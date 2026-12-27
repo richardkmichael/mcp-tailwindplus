@@ -1,0 +1,77 @@
+{
+  "manifest_version": "0.4",
+  "name": "mcp-tailwindplus",
+  "display_name": "TailwindPlus",
+  "version": "set by build.py",
+  "description": "Search, preview and use your TailwindPlus UI components.",
+  "long_description": "Ask for a TailwindPlus component in your own words, try it in the conversation, and get its HTML, React or Vue code.\n\n### Download your components\n\nThe components are licensed content, so you download them with your own TailwindPlus account. Copy the command for your computer, paste it, and log in when it asks. Your login is not shared with Claude.\n\nMac or Linux, in Terminal:\n\n```bash\ncurl -fsSL https://richardkmichael.github.io/tailwindplus-downloader/install.sh | sh\n```\n\nWindows, in PowerShell:\n\n```powershell\nirm https://richardkmichael.github.io/tailwindplus-downloader/install.ps1 | iex\n```\n\nThis project is not affiliated with Tailwind Labs.",
+  "author": {
+    "name": "Richard Michael",
+    "url": "https://github.com/richardkmichael"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/richardkmichael/mcp-tailwindplus"
+  },
+  "homepage": "https://github.com/richardkmichael/mcp-tailwindplus",
+  "support": "https://github.com/richardkmichael/mcp-tailwindplus/issues",
+  "icon": "icon.png",
+  "server": {
+    "type": "uv",
+    "entry_point": "src/mcp_tailwindplus/__init__.py",
+    "mcp_config": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "${__dirname}",
+        "mcp-tailwindplus",
+        "--tailwindplus-data=${user_config.data_file}"
+      ]
+    }
+  },
+  "user_config": {
+    "data_file": {
+      "type": "file",
+      "title": "Data file (optional)",
+      "description": "Leave empty if you downloaded the components with the command above. Otherwise, choose the JSON file created by the TailwindPlus Downloader.",
+      "default": "",
+      "required": false
+    }
+  },
+  "tools": [
+    {
+      "name": "search_component_names",
+      "description": "Search for components by name, visible text and parts"
+    },
+    {
+      "name": "list_component_names",
+      "description": "List the components, or those in one category"
+    },
+    {
+      "name": "get_component_by_full_name",
+      "description": "Get a component's code"
+    },
+    {
+      "name": "get_component_preview_by_full_name",
+      "description": "Show a component's interactive preview"
+    },
+    {
+      "name": "search_components_by_code",
+      "description": "Find the component that code was copied from"
+    },
+    {
+      "name": "find_components_in_code",
+      "description": "Find all the components used in a page"
+    },
+    {
+      "name": "list_tailwindplus_information",
+      "description": "Show the data file's version and component count"
+    }
+  ],
+  "compatibility": {
+    "platforms": ["darwin", "win32", "linux"]
+  },
+  "keywords": ["tailwindplus", "tailwindcss", "components", "design", "ui"],
+  "license": "MIT"
+}

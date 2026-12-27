@@ -27,6 +27,8 @@ The project separates domain logic from MCP wiring:
   tool's results in the client.
 - `src/mcp_tailwindplus/skills/` — the skills the server provides to clients, one folder each. They
   are not skills for working on this project, which are in `.claude/skills/`.
+- `desktop-extension/` — the manifest, icon and build script of the Claude Desktop extension, which
+  bundles the server's source.
 - `src/mcp_tailwindplus/__init__.py` — entrypoint, CLI argument parsing.
 
 This decoupling is intentional: `test_tailwind_plus.py` tests domain logic in isolation (no

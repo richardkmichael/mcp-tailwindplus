@@ -165,6 +165,18 @@ Internal changes alone (tests, CI, refactoring) are a patch release if released 
     The README tells users to run the server from `@latest`, so a release that does not move it
     leaves every reader of the README on the previous version.
 
+## Claude Desktop Extension
+
+Publishing a release runs `.github/workflows/desktop-extension.yml`, which attaches
+`mcp-tailwindplus.mcpb` to it.  The README links to the newest release's file, so check that it is
+there:
+
+```bash
+gh release view <new-tag> --json assets --jq '.assets[].name'
+```
+
+A draft has the file only once it is published.
+
 ## Changelog Format
 
 Point-form, describing what changed for users and clients, not restating commit subjects.  Leave out
