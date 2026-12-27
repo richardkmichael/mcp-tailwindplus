@@ -46,7 +46,34 @@ _PREVIEW_VIEWER_HTML = """\
     document.getElementById("tw-component-css").textContent = componentCSS;
 
     // Extract component markup from the preview body
-    document.getElementById("preview-container").innerHTML = doc.body.innerHTML;
+    const container = document.getElementById("preview-container");
+    container.innerHTML = doc.body.innerHTML;
+    // Some previews set the page's background and height here.
+    document.documentElement.className = doc.documentElement.className;
+
+    // The preview's own scripts open its menus and dialogs, and run its command
+    // palettes. Scripts set through innerHTML do not run, but new elements do.
+    // They need the preview's elements set up, which takes until the next task.
+    setTimeout(() => {{
+      const scripts = [...container.querySelectorAll("script:not([src])")];
+      let modulesLeft = scripts.filter((script) => script.type === "module").length;
+      // Some modules wait for this event of TailwindPlus Elements, which came
+      // before the preview if the library had already loaded.
+      window.previewModuleRan = () => {{
+        modulesLeft -= 1;
+        if (modulesLeft === 0 && customElements.get("el-dialog")) {{
+          window.dispatchEvent(new Event("elements:ready"));
+        }}
+      }};
+      for (const inert of scripts) {{
+        const script = document.createElement("script");
+        script.type = inert.type;
+        script.textContent = inert.textContent;
+        // Browsers do not report that an inline module has run.
+        if (script.type === "module") script.textContent += "\\n;window.previewModuleRan();";
+        inert.replaceWith(script);
+      }}
+    }});
   }};
 
   await app.connect();

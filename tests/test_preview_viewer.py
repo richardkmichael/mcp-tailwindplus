@@ -26,3 +26,10 @@ class TestPreviewViewerHTML:
         assert "ontoolresult" in html
         assert "DOMParser" in html
         assert "tailwindcss" in html
+
+    def test_viewer_runs_the_scripts_of_a_preview(self):
+        """A preview's scripts open its menus and dialogs, and those set through
+        innerHTML do not run, so the viewer replaces them with new elements."""
+        html = get_preview_viewer_html()
+        assert 'querySelectorAll("script:not([src])")' in html
+        assert 'createElement("script")' in html
