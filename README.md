@@ -1,33 +1,45 @@
 # TailwindPlus MCP Server
 
-An MCP (Model Context Protocol) server for TailwindPlus UI components.
+An [MCP](https://modelcontextprotocol.io/) server that lists, searches and returns
+[TailwindPlus](https://tailwindcss.com/plus) UI components from a data file on your computer. An MCP
+client such as Claude Code can use it to find a component, read its HTML, React or Vue code, and
+identify the components already used in a project.
 
-## Quick Start
+## Requirements
 
-1. Obtain a TailwindPlus components JSON file using the [TailwindPlus Downloader](https://github.com/richardkmichael/tailwindplus-downloader).
+- A TailwindPlus components JSON file. The components are licensed content, so the file is not part
+  of this project. With a TailwindPlus account, create the file with the
+  [TailwindPlus Downloader](https://github.com/richardkmichael/tailwindplus-downloader).
+- [`uv`](https://docs.astral.sh/uv/getting-started/installation/), which provides `uvx`.
 
-2. Install [`uv`](https://docs.astral.sh/uv/getting-started/installation/) for `uvx`.
+## Installation
 
-3. Add to Claude Code:
+### Claude Code
 
-`claude mcp add tailwindplus uvx -- git+https://git@github.com/richardkmichael/mcp-tailwindplus@latest --tailwindplus-data /path/to/tailwindplus-components.json`
+```bash
+claude mcp add tailwindplus -- uvx git+https://github.com/richardkmichael/mcp-tailwindplus@latest --tailwindplus-data /path/to/tailwindplus-components.json
+```
 
-4. Optionally, set your project's TailwindPlus settings by adding them to the command, for example
-   `--framework react --tailwind-version 4 --mode system`. The server tells Claude to use them, and
-   offers them first when completing resource URIs. See [Project Settings](#project-settings).
+To set the project's framework, Tailwind CSS version and theme mode, add
+[project settings](#project-settings) to the end of the command, for example
+`--framework react --tailwind-version 4 --mode system`.
 
-### Shared config (team)
+### Shared team configuration
 
-Add with project scope and the project's settings, and set env
-`MCP_TAILWINDPLUS_DATA=/path/to/tailwindplus-components.json`:
+To share the configuration with a team, add the server with project scope, and take the path of the
+data file from an environment variable:
 
-`claude mcp add -s project tailwindplus uvx -- git+https://git@github.com/richardkmichael/mcp-tailwindplus@latest --framework react --tailwind-version 4 --mode system`
+```bash
+claude mcp add -s project tailwindplus -e 'MCP_TAILWINDPLUS_DATA=${MCP_TAILWINDPLUS_DATA}' -- uvx git+https://github.com/richardkmichael/mcp-tailwindplus@latest --framework react --tailwind-version 4 --mode system
+```
 
-This will allow `.mcp.json` to be commited to the repository, and but different component files can be used if necessary.
+The single quotes keep the shell from replacing the variable, so the `.mcp.json` file that Claude
+Code writes holds no path and can be committed. Each developer sets `MCP_TAILWINDPLUS_DATA` to the
+path of their own data file before starting Claude Code.
 
-## Other clients
+### Other clients
 
-To configure it in another MCP client:
+Most MCP clients accept this configuration:
 
 ```json
 {
@@ -44,219 +56,168 @@ To configure it in another MCP client:
 }
 ```
 
-Or, to run directly:
+### Claude Desktop
+
+A custom connector in Claude Desktop needs an HTTPS URL that is not on `localhost`. Run the server
+over HTTP, and open a tunnel to it with [ngrok](https://ngrok.com/):
 
 ```bash
-uvx git+https://github.com/richardkmichael/mcp-tailwindplus@latest --tailwindplus-data /path/to/tailwindplus-components.json
-```
+# Terminal 1: serve over HTTP, and accept the requests that the tunnel forwards
+uvx git+https://github.com/richardkmichael/mcp-tailwindplus@latest --tailwindplus-data /path/to/tailwindplus-components.json --transport http --allowed-host "*.ngrok-free.app"
 
-## Claude Desktop
-
-Claude Desktop requires HTTPS for HTTP-based MCP servers and does not permit
-localhost URLs. Use [ngrok](https://ngrok.com/) to expose the server:
-
-```bash
-# Terminal 1: start the MCP server over HTTP, accepting requests the tunnel forwards
-mcp-tailwindplus --transport http --allowed-host "*.ngrok-free.app"
-
-# Terminal 2: tunnel via ngrok (terminates TLS at its edge)
+# Terminal 2: open the tunnel
 ngrok http 8000
 ```
 
-Then add the ngrok URL (`https://<id>.ngrok-free.app/mcp`) as a custom
-connector in Claude Desktop (Settings > Connectors > Add custom connector).
+Then, in Claude Desktop, add `https://<id>.ngrok-free.app/mcp` under Settings > Connectors > Add
+custom connector. If ngrok shows a URL under another domain, give that domain to `--allowed-host`.
 
-ngrok handles TLS termination, so the MCP server itself runs plain HTTP. Over HTTP, the server
-rejects requests naming a host other than its bind address, `localhost`, or a host given with
-`--allowed-host`, so a web page cannot reach it through DNS rebinding.
+Warning: the tunnel makes the server, and so your licensed TailwindPlus components, reachable by
+anyone who has the URL, without authentication. Stop the tunnel when you are done.
 
-The tunnel makes the server, and so your licensed TailwindPlus components, reachable by anyone who
-has the URL, without authentication. Stop the tunnel when you are done.
+Over HTTP, the server rejects requests whose `Host` header names anything other than its bind
+address, `localhost`, or a host given with `--allowed-host`. This stops a web page from reaching a
+local server through DNS rebinding. It does not protect a server behind a tunnel.
 
-Claude Desktop also supports MCP Apps, which renders component previews
-visually in the conversation (rather than returning raw HTML). This activates
-automatically when using the `get_component_preview_by_full_name` tool.
+## Usage
 
-## Tips
+Ask for components in your own words, for example:
 
-The TailwindPlus components JSON file has a __version__.
+```
+> Find a TailwindPlus search input for the app header.
+> Which TailwindPlus components is src/pages/Pricing.vue built from?
+```
 
-To perform future markup maintenance easily, tell Claude to add the component __name__ and __version__ as a comment in source code.
+A component's full name has four levels separated by dots: product, category, subcategory and
+component. For example, `Application UI.Forms.Input Groups.Input with leading icon`. The products
+are `Application UI`, `Marketing` and `Ecommerce`.
+
+Each component comes in three frameworks (`html`, `react`, `vue`) and two Tailwind CSS versions
+(`3`, `4`). Application UI and Marketing components have the modes `light`, `dark` and `system`.
+Ecommerce components have only the mode `none`.
+
+To make later updates easier, ask for a comment with the component's name and data version around
+the code that is added:
 
 ```javascript
 // Start: Application UI > Forms > Input Groups > Input with leading icon | v.2025-07-15-002529
-
-// code
-
 // End: Application UI > Forms > Input Groups > Input with leading icon | v.2025-07-15-002529
 ```
 
-## Example usage
+The server can identify components without these comments, but only a comment records the version
+they came from.
 
-Ask for UI:
+## Configuration
 
-```claude
-> I need a simple one-line search input to put in the app header.
+| Option                     | Description                                                      |
+| -------------------------- | ---------------------------------------------------------------- |
+| `--tailwindplus-data PATH` | Path to the data file, unless `MCP_TAILWINDPLUS_DATA` is set.    |
+| `--framework`              | The project's framework: `html`, `react` or `vue`.               |
+| `--tailwind-version`       | The project's Tailwind CSS version: `3` or `4`.                  |
+| `--mode`                   | The project's theme mode: `light`, `dark` or `system`.           |
+| `--transport`              | `stdio` (default) or `http`.                                     |
+| `--host`                   | Bind address for HTTP. The default is `127.0.0.1`.               |
+| `--port`                   | Port for HTTP. The default is `8000`.                            |
+| `--allowed-host HOST`      | Another host name or pattern that requests may name. Repeatable. |
+| `--clear-cache`            | Remove all cache files and exit.                                 |
+| `--debug`                  | Log debug messages, and print tracebacks for startup errors.     |
 
- mcp-tailwindplus - Get Component by Full Name (MCP)(full_name: "Application UI.Forms.Input Groups.Input with leading icon", framework: "react", tailwind_version: "4", mode: "light")
-  ⎿  {
-       "version": "2025-07-14-204017",
-       "full_name": "Application UI.Forms.Input Groups.Input with leading icon",
-     … +15 lines (ctrl+r to expand)
+Four options can also be set with environment variables. The option is used when both are given, and
+an empty variable counts as not set.
 
- mcp-tailwindplus - Get Component by Full Name (MCP)(full_name: "Application UI.Forms.Input Groups.Input with keyboard shortcut", framework: "react", tailwind_version: "4", mode: "light")
-  ⎿  {
-       "version": "2025-07-14-204017",
-       "full_name": "Application UI.Forms.Input Groups.Input with keyboard shortcut",
-     … +16 lines (ctrl+r to expand)
+| Environment variable                | Option                |
+| ----------------------------------- | --------------------- |
+| `MCP_TAILWINDPLUS_DATA`             | `--tailwindplus-data` |
+| `MCP_TAILWINDPLUS_FRAMEWORK`        | `--framework`         |
+| `MCP_TAILWINDPLUS_TAILWIND_VERSION` | `--tailwind-version`  |
+| `MCP_TAILWINDPLUS_MODE`             | `--mode`              |
 
+### Project settings
 
- Perfect! Here are two ideal options for a header search input:
+`--framework`, `--tailwind-version` and `--mode` describe the project the components are for. They
+have two effects:
 
-  1. Input with Leading Icon
+- The server's instructions tell the model to use these values when it retrieves components, unless
+  the user asks for something else.
+- When a client completes a resource URI, the project's value is offered first.
 
-  Application UI.Forms.Input Groups.Input with leading icon
-  - Simple search input with magnifying glass icon
-  - Just swap the EnvelopeIcon for MagnifyingGlassIcon
-  - Clean, compact design perfect for headers
+Ecommerce components use the mode `none` whatever `--mode` is.
 
-  2. Input with Keyboard Shortcut
+### Cache
 
-  Application UI.Forms.Input Groups.Input with keyboard shortcut
-  - Shows "⌘K" shortcut hint
-  - Modern search UX that users expect
-  - Great for power users
-
-  For a header, I'd recommend the first one with a search icon - it's the most recognizable and space-efficient.
-```
-
-Claude appreciates other types of help too:
-
-```
-# Referring to "component" means TailwindPlus component.
-  ⎿  Got it.
-```
-
-Ask for code for a use-case, help with a sketch:
-
-```
-> Show me the code for an input component we can use for a URL with the schema, e.g., `https:// [INPUT]`
-
-⏺ I'll search for a TailwindPlus input component that would work well for URL input with a schema prefix.
-
-⏺ mcp-tailwindplus - Search Component Names (MCP)(search_term: "input")
-  ⎿  [
-       {
-         "full_name": "Application UI.Forms.Input Groups.Input with inset label",
-         "prose": ["Name", "Jane Smith"],
-     … +60 lines (ctrl+r to expand)
-
-⏺ Perfect! Let me get the "Input with inline leading add-on" component, which would be ideal for showing a URL schema
-  prefix like "https://".
-
-⏺ mcp-tailwindplus - Get Component by Full Name (MCP)(full_name: "Application UI.Forms.Input Groups.Input with inline add-on", framework: "react", tailwind_version: "4", mode: "light")
-  ⎿  {
-       "version": "2025-07-14-204017",
-       "full_name": "Application UI.Forms.Input Groups.Input with inline add-on",
-     … +15 lines (ctrl+r to expand)
-
-⏺ Here's a TailwindPlus React component for URL input with the "https://" schema prefix:
-
-   <Claude shows React code>
-```
-
-### Environment Variables
-
-- `MCP_TAILWINDPLUS_DATA`: Path to TailwindPlus component data file (alternative to `--tailwindplus-data`)
-- `MCP_TAILWINDPLUS_FRAMEWORK`, `MCP_TAILWINDPLUS_TAILWIND_VERSION`, `MCP_TAILWINDPLUS_MODE`: The
-  project settings below (alternatives to `--framework`, `--tailwind-version`, `--mode`)
-
-### Project Settings
-
-Set the project's framework (`html`, `react`, `vue`), Tailwind CSS version (`3`, `4`), and theme
-mode (`light`, `dark`, `system`) with `--framework`, `--tailwind-version`, and `--mode`. When a
-client completes a resource URI, these values are offered first, so accepting the first suggestion
-for each fills in the project's settings. The server's instructions also name them, so the model
-uses them when retrieving components. eCommerce components still use mode `none`.
+The first time the server starts with a data file, it builds a SQLite cache in the user's cache
+directory. This takes a few seconds, and tool calls wait until it is done. Later starts reuse the
+cache. The server removes caches of data files that have changed or are gone, and `--clear-cache`
+removes them all.
 
 ### Updating the data file
 
 A running server moves to a new data file without a restart, whether the file is replaced or a
-symbolic link to it is changed. The first call after the change starts the move, and calls use the
-previous data until the new data is ready, which takes a few seconds the first time. If the new file
-is invalid, the server keeps the previous data, and `list_tailwindplus_information` reports the
+symbolic link to it is changed. The first tool call after the change starts the move. Calls return
+the previous data until the new cache is ready, which takes a few seconds. If the new file is
+invalid, the server keeps the previous data, and `list_tailwindplus_information` reports the
 problem.
 
-## Available Tools
+## Tools
 
-1. `list_component_names` - List component names, all or those under a branch such as
-   `Application UI.Forms`
-2. `get_component_by_full_name` - Get component code (HTML/React/Vue)
-3. `get_component_preview_by_full_name` - Get component preview HTML
-4. `search_component_names` - Search components by name, visible text, named parts (icons, UI
-   components, HTML elements, labeled sections), and category description; returns the best matches
-   with their text
-5. `search_components_by_code` - Find the components code was copied from, by its classes and
-   elements, also after edits or when only part was copied; returns the best matches with their
-   closest Tailwind version and mode
-6. `find_components_in_code` - Find all the components in a file or page, also after edits; returns
-   each with its closest Tailwind version and mode and the share of it found
+All tools are read-only.
 
-## Available Resources
+- `search_component_names`: Search by words in component names, visible text, named parts (icons, UI
+  components, HTML elements, labeled sections) and category descriptions. Words may be partial.
+  Results match every word, or any word when no component matches them all. Each result includes the
+  component's text and parts.
+- `list_component_names`: List all component names, or those under a branch such as
+  `Application UI.Forms`.
+- `get_component_by_full_name`: Return a component's code for a framework, Tailwind CSS version and
+  mode, with the version of the data it came from. An unknown name returns suggestions.
+- `get_component_preview_by_full_name`: Return a component's preview HTML. Clients that support MCP
+  Apps, such as Claude Desktop, show the rendered preview in the conversation.
+- `search_components_by_code`: Rank the components that one piece of code was most likely copied
+  from, by its classes and elements. This also works after edits, or when only part was copied. Each
+  result has its closest Tailwind CSS version and mode, and a similarity from 0 to 1.
+- `find_components_in_code`: Find all the components in a file or page, also after edits. Each
+  result has its closest Tailwind CSS version and mode, and the share of the component found, from 0
+  to 1.
+- `list_tailwindplus_information`: Return the data file's version, download date and component
+  count.
 
-MCP resources provide direct URI access to components. Each level of a component's dotted name is
-its own path segment:
+## Resources
 
-- `Component Code` (JSON):
-  `twplus://components/{product}/{category}/{subcategory}/{component}/{framework}/{tailwind_version}/{mode}`
-- `Component Preview` (HTML): the same URI followed by `/preview`
+Clients that support resource templates can read components by URI. Each level of the component's
+name is one path segment:
 
-For example, the HTML code of `Application UI.Forms.Input Groups.Input with leading icon` for
-Tailwind CSS 4 in light mode:
+```
+twplus://components/{product}/{category}/{subcategory}/{component}/{framework}/{tailwind_version}/{mode}
+```
+
+That URI returns the code as JSON. The same URI followed by `/preview` returns the preview HTML.
+
+For example, this URI gives the HTML code of
+`Application UI.Forms.Input Groups.Input with leading icon` for Tailwind CSS 4 in light mode:
 
 ```
 twplus://components/Application UI/Forms/Input Groups/Input with leading icon/html/4/light
 ```
 
-⚠️ **Note**: Resources require MCP clients that support "resource templates". Not all clients support this feature.
-
-### Parameters
-
-- `product`, `category`, `subcategory`, `component`: The four levels of the component's dotted name
-- `framework`: `html`, `react`, or `vue`
-- `tailwind_version`: `3` or `4` (Tailwind CSS version)
-- `mode`: `light`, `dark`, or `system` for Application UI and Marketing components; `none` for
-  Ecommerce components
-
-## Component Organization
-
-Components are organized hierarchically:
-- Categories: Marketing, Application UI, Ecommerce, etc.
-- Full Names: Use dot-separated paths like `Marketing.Hero Sections.Simple centered`
-- Search: Matches words, including partial words, in names, visible text, named parts, and
-  subcategory descriptions
+The server completes each parameter for clients that ask, one name level at a time.
 
 ## Development
 
 ```bash
-# Setup
-uv sync
-
-# Run server
-uv run mcp-tailwindplus --tailwindplus-data /path/to/data.json
-
-# Test
-uv run pytest tests/ -v
-
-# Format
-uv run ruff format .
-uv run ruff check . --fix
+uv sync                                                          # Install dependencies
+uv run mcp-tailwindplus --tailwindplus-data /path/to/data.json   # Run the server
+uv run pytest                                                    # Run the tests
+uv run ruff format .                                             # Format
+uv run ruff check . --fix                                        # Lint
 ```
 
-## Running in this project
+Continuous integration runs the tests on Linux, macOS and Windows. [CLAUDE.md](CLAUDE.md) describes
+the architecture.
 
-To use the server in Claude Code while developing it, create `.mcp.json` in the project root. Git
-ignores it, because it holds the path to your own data file:
+### Using the server while developing it
+
+To use the server in Claude Code inside this project, create `.mcp.json` in the project root. Git
+ignores this file, because it holds the path to your own data file:
 
 ```json
 {
@@ -282,53 +243,27 @@ ignores it, because it holds the path to your own data file:
 ```
 
 Claude Code uses `MCP_TAILWINDPLUS_DATA` from the shell if it is set, and otherwise the path after
-`:-`. To use another data file for one session, such as a "short" one from the downloader
-(`--debug-short-test`), set the variable when starting Claude Code:
+`:-`. To use another data file for one session, set the variable when starting Claude Code:
 
 ```bash
-MCP_TAILWINDPLUS_DATA=/path/to/short-data.json claude
+MCP_TAILWINDPLUS_DATA=/path/to/other-data.json claude
 ```
 
-## Running a development version in another project
+The other two servers give Claude Code the FastMCP documentation and the MCP specification.
 
-To test a development version of this MCP in another project, add to the other project's `.mcp.json`:
+To use a development version in another project, run this in that project:
 
-`claude mcp add -s project tailwindplus -- uv --directory $( readlink -fn path/to/mcp-tailwindplus/development ) run mcp-tailwindplus`
-
-Resulting in `.mcp.json` similar to:
-
-```json
-{
-  "mcpServers": {
-    "tailwindplus": {
-      "type": "stdio",
-      "command": "uv",
-      "args": [
-        "--directory",
-        "/absolute/path/to/mcp-tailwindplus/development",
-        "run",
-        "mcp-tailwindplus"
-      ],
-      "env": {}
-    }
-  }
-}
+```bash
+claude mcp add -s project tailwindplus -- uv --directory /absolute/path/to/mcp-tailwindplus run mcp-tailwindplus --tailwindplus-data /path/to/data.json
 ```
 
-## Inspecting the server directly
+To call the tools and read the schemas by hand, use the
+[MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector):
 
-Use the [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector) to execute MCP
-commands interactively, review MCP schema for Tools and Resources, etc.:
-
-```
+```bash
 MCP_TAILWINDPLUS_DATA=/path/to/data.json npx @modelcontextprotocol/inspector uv run mcp-tailwindplus
 ```
 
-## Data Source
+## License
 
-Requires a TailwindPlus components JSON file.  Obtain one using the [TailwindPlus
-Downloader](https://github.com/richardkmichael/tailwindplus-downloader).
-
-Configure via:
-- Command line: `--tailwindplus-data /path/to/data.json`
-- Environment: `MCP_TAILWINDPLUS_DATA=/path/to/data.json`
+[MIT](LICENSE). The license covers this server, not the TailwindPlus components.
