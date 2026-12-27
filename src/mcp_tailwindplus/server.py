@@ -7,9 +7,12 @@ from enum import Enum
 from importlib.metadata import metadata
 
 from fastmcp import FastMCP, Skill
-from fastmcp.apps import AppConfig, ResourceCSP
+from fastmcp.apps import UI_EXTENSION_ID, AppConfig, ResourceCSP
+from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.skills.provider import SkillCatalogProvider
+from fastmcp.tools import ToolResult
 from mcp.types import (
+    CallToolRequestParams,
     CompletionArgument,
     CompletionContext,
     Icon,
@@ -43,6 +46,8 @@ _ICON = Icon(
 
 # Skills the server provides, each a folder of the package's skills directory.
 _SKILLS = ("build-tailwindplus-page", "update-tailwindplus-components")
+
+_PREVIEW_TOOL = "get_component_preview_by_full_name"
 _PREVIEW_VIEWER_URI = "ui://tailwindplus/preview-viewer"
 
 _INSTRUCTIONS = """\
@@ -128,6 +133,39 @@ def _instructions(
     )
 
 
+class _RenderedPreviews(Middleware):
+    """Tell the model that a preview is rendered, in clients that render it.
+
+    MCP Apps gives the model a result's content, and the viewer its structured
+    content. The preview's HTML in the content would cost the model many tokens,
+    and without being told that the user sees the preview, the model may draw it
+    again. Other clients get the HTML in the content too.
+    """
+
+    async def on_call_tool(
+        self,
+        context: MiddlewareContext[CallToolRequestParams],
+        call_next: CallNext[CallToolRequestParams, ToolResult],
+    ) -> ToolResult:
+        result = await call_next(context)
+        if (
+            context.message.name != _PREVIEW_TOOL
+            or result.is_error
+            or context.fastmcp_context is None
+            or not context.fastmcp_context.client_supports_extension(UI_EXTENSION_ID)
+        ):
+            return result
+        return ToolResult(
+            content=(
+                "The user now sees this component's rendered, interactive preview, "
+                "so do not draw or describe it again. For its code, call "
+                "get_component_by_full_name."
+            ),
+            structured_content=result.structured_content,
+            meta=result.meta,
+        )
+
+
 def create_server(
     tailwind_plus_instance: TailwindPlus,
     version: str = "",
@@ -156,6 +194,8 @@ def create_server(
         cache_ttl=300,
         cache_scope="public",
     )
+
+    server.add_middleware(_RenderedPreviews())
 
     server.tool(
         tailwind_plus_instance.list_component_names,
@@ -186,7 +226,7 @@ def create_server(
 
     server.tool(
         tailwind_plus_instance.get_component_preview_by_full_name,
-        description="Retrieve the preview HTML for a specific TailwindPlus component by full name, framework, version, and mode",
+        description="Preview a specific TailwindPlus component by full name, framework, version, and mode. Clients that support MCP Apps show the user the rendered preview; others receive its HTML",
         tags={"get", "components", "preview"},
         annotations={
             "title": "Get Component Preview by Full Name",

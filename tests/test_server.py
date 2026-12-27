@@ -3,8 +3,10 @@ import re
 
 import pytest
 from fastmcp import Client
+from fastmcp.apps import UI_EXTENSION_ID
 from fastmcp.exceptions import ResourceError, ToolError
 from fastmcp.skills import SkillsClientExtension
+from mcp.client import advertise
 from mcp.types import ResourceTemplateReference
 
 from mcp_tailwindplus.server import create_server
@@ -521,6 +523,46 @@ class TestMCPAppsPreviewViewer:
             "mcp_tailwindplus.server.get_preview_viewer_html", lambda: "changed"
         )
         assert await viewer_uri() != first
+
+    PREVIEW_CALL = (
+        "get_component_preview_by_full_name",
+        {
+            "full_name": "Application UI.Forms.Input Groups.With icon",
+            "framework": "html",
+            "tailwind_version": "4",
+            "mode": "light",
+        },
+    )
+
+    @pytest.mark.asyncio
+    async def test_model_is_told_a_preview_is_rendered(self, mcp_server):
+        """In a client that renders MCP Apps, the model reads a note, and the
+        viewer gets the HTML."""
+        extensions = [advertise(UI_EXTENSION_ID)]
+        async with Client(mcp_server, extensions=extensions) as client:
+            result = await client.call_tool(*self.PREVIEW_CALL)
+
+        [content] = result.content
+        assert "now sees" in content.text
+        assert "<div>" not in content.text
+        assert result.structured_content == {
+            "result": "<div>Input with icon preview</div>"
+        }
+
+    @pytest.mark.asyncio
+    async def test_other_clients_get_the_preview_html(self, mcp_server):
+        async with Client(mcp_server) as client:
+            result = await client.call_tool(*self.PREVIEW_CALL)
+
+        assert result.content[0].text == "<div>Input with icon preview</div>"
+
+    @pytest.mark.asyncio
+    async def test_preview_errors_are_not_reported_as_rendered(self, mcp_server):
+        name, arguments = self.PREVIEW_CALL
+        extensions = [advertise(UI_EXTENSION_ID)]
+        async with Client(mcp_server, extensions=extensions) as client:
+            with pytest.raises(ToolError, match="not found"):
+                await client.call_tool(name, {**arguments, "full_name": "No.Such.One"})
 
     @pytest.mark.asyncio
     async def test_twplus_preview_resource_uses_text_html(self, mcp_server):

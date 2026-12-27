@@ -26,12 +26,13 @@ _PREVIEW_VIEWER_HTML = """\
   }}, {{ capture: true }});
   document.addEventListener("submit", (event) => event.preventDefault());
 
-  app.ontoolresult = ({{ content }}) => {{
-    const text = content?.find(c => c.type === "text");
-    if (!text) return;
+  app.ontoolresult = ({{ content, structuredContent }}) => {{
+    // The content has the HTML only in clients not known to support MCP Apps.
+    const html = structuredContent?.result ?? content?.find(c => c.type === "text")?.text;
+    if (!html) return;
 
     const parser = new DOMParser();
-    const doc = parser.parseFromString(text.text, "text/html");
+    const doc = parser.parseFromString(html, "text/html");
 
     // Extract compiled component CSS from the preview HTML
     const styles = doc.querySelectorAll("style");
