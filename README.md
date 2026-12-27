@@ -191,6 +191,8 @@ uses them when retrieving components. eCommerce components still use mode `none`
 5. `search_components_by_code` - Find the components code was copied from, by its classes and
    elements, also after edits or when only part was copied; returns the best matches with their
    closest Tailwind version and mode
+6. `find_components_in_code` - Find all the components in a file or page, also after edits; returns
+   each with its closest Tailwind version and mode and the share of it found
 
 ## Available Resources
 

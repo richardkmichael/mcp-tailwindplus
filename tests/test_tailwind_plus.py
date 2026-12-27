@@ -20,6 +20,7 @@ from mcp_tailwindplus.tailwind_plus import (
     MAX_RESULT_PROSE_CHARS,
     MAX_SEARCH_RESULTS,
     MAX_SEARCH_WORDS,
+    MIN_COMPONENT_COVERAGE,
     CodeMatch,
     Component,
     ComponentNotFoundError,
@@ -569,6 +570,65 @@ class TestCodeSearch:
             tailwind_plus_instance.search_components_by_code(
                 "<div></div>", Framework.HTML, limit=limit
             )
+
+
+class TestFindComponentsInCode:
+    """Test finding the several components a file was assembled from."""
+
+    EMAIL_INPUT = TestCodeSearch.EMAIL_INPUT
+    SELECT_MENU = TestCodeSearch.SELECT_MENU
+
+    def _code(self, tailwind_plus, full_name):
+        return tailwind_plus.get_component_by_full_name(
+            full_name, Framework.HTML, TailwindVersion.V4, Mode.LIGHT
+        ).code
+
+    def test_each_component_of_a_file_is_found_once(self, tailwind_plus_instance):
+        email = self._code(tailwind_plus_instance, self.EMAIL_INPUT)
+        select = self._code(tailwind_plus_instance, self.SELECT_MENU)
+
+        found = tailwind_plus_instance.find_components_in_code(
+            f"<main>{email}{select}{email}</main>", Framework.HTML
+        )
+
+        assert sorted(component.full_name for component in found) == [
+            self.EMAIL_INPUT,
+            self.SELECT_MENU,
+        ]
+        assert found[0].coverage == 1.0
+        assert found[0].tailwind_version is TailwindVersion.V4
+        assert found[0].mode is Mode.LIGHT
+
+    def test_edited_component_is_found(self, tailwind_plus_instance):
+        code = self._code(tailwind_plus_instance, self.EMAIL_INPUT).replace(
+            "gray", "slate"
+        )
+
+        [first, *_] = tailwind_plus_instance.find_components_in_code(
+            code, Framework.HTML
+        )
+
+        assert first.full_name == self.EMAIL_INPUT
+        assert MIN_COMPONENT_COVERAGE <= first.coverage < 1
+
+    def test_component_with_little_in_the_code_is_not_found(
+        self, tailwind_plus_instance
+    ):
+        """Sharing a common class or two is not containing a component."""
+        code = '<p class="block text-gray-900">Hello</p>'
+
+        assert tailwind_plus_instance.search_components_by_code(code, Framework.HTML)
+        assert (
+            tailwind_plus_instance.find_components_in_code(code, Framework.HTML) == []
+        )
+
+    @pytest.mark.parametrize(
+        "code", ["", "plain text", '<div class="unknown-class"></div>']
+    )
+    def test_code_sharing_nothing(self, tailwind_plus_instance, code):
+        assert (
+            tailwind_plus_instance.find_components_in_code(code, Framework.HTML) == []
+        )
 
 
 class TestSQLiteCache:

@@ -64,9 +64,11 @@ Searching:
   list_component_names, such as 'Marketing.Page Sections.Footers'.
 - Icons are named by their shape, not their meaning: search 'exclamation triangle' for a
   warning icon.
-- search_components_by_code finds the components code was copied from, by its classes and
-  elements, after edits and when only part was copied. Use it to identify components already
-  in a project, such as before updating them.
+- find_components_in_code finds the components in a file or page, by their classes and elements,
+  also after edits. Use it to identify components already in a project, such as before updating
+  them.
+- search_components_by_code ranks the components one piece of code may have been copied from,
+  also when only part was copied. Use it when a component found is uncertain.
 
 IMPORTANT - Mode Requirements:
 
@@ -209,6 +211,17 @@ def create_server(
         tags={"search", "components", "code"},
         annotations={
             "title": "Search Components by Code",
+            "readOnlyHint": True,
+            "idempotentHint": True,
+        },
+    )
+
+    server.tool(
+        tailwind_plus_instance.find_components_in_code,
+        description="Find all the TailwindPlus components in code that may hold several, such as a whole file or page, also after edits. Returns each component once, clearest first, with its closest Tailwind version and mode and the share of it found, from 0 to 1. To compare alternatives for one component, use search_components_by_code",
+        tags={"search", "components", "code"},
+        annotations={
+            "title": "Find Components in Code",
             "readOnlyHint": True,
             "idempotentHint": True,
         },

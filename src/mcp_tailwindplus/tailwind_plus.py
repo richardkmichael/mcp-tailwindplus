@@ -45,6 +45,11 @@ CACHE_FORMAT = "4"
 
 MAX_SEARCH_RESULTS = 50
 
+# The least share of a component that code must have to contain it. In files made
+# of several edited components, a lower share finds few more of them and
+# more that are not there; a higher one misses many.
+MIN_COMPONENT_COVERAGE = 0.15
+
 # Far more words than any description of a component needs. Each word adds a
 # prefix match to the full-text query, whose time grows faster than the number
 # of words, so the cap keeps a long search term from running for minutes.
@@ -176,6 +181,18 @@ class CodeMatch:
     mode: Mode
     # From 0 to 1; 1 is code with exactly the component's classes and elements.
     similarity: float
+
+
+@dataclass
+class ContainedComponent:
+    """A component variant found in code that may hold several."""
+
+    full_name: str
+    tailwind_version: TailwindVersion
+    mode: Mode
+    # From 0 to 1, the share of the component's classes and elements found in
+    # the code, leaving out those of the components found before it.
+    coverage: float
 
 
 class ComponentNotFoundError(Exception):
@@ -1119,46 +1136,28 @@ class TailwindPlus:
             )
 
         tokens = extract_structure(code, jsx=framework is Framework.REACT)
-        if not tokens:
+        known_tokens = self._known_tokens(tokens, framework)
+        if not known_tokens:
             return []
-        token_list = json.dumps(sorted(tokens))
 
         shared_weights: dict[int, float] = defaultdict(float)
-        known_weight, known_count = 0.0, 0
+        for weight, snippet_ids in known_tokens:
+            for snippet_id in snippet_ids:
+                shared_weights[snippet_id] += weight
+        known_weight = sum(weight for weight, _ in known_tokens)
+
         with self._reading() as db:
-            token_rows = db.execute(
-                """
-                SELECT weight, snippet_ids FROM structure_tokens
-                WHERE framework = ? AND token IN (SELECT value FROM json_each(?))
-                """,
-                (framework.value, token_list),
-            ).fetchall()
             (snippet_count,) = db.execute(
                 "SELECT COUNT(*) FROM structure_snippets WHERE framework = ?",
                 (framework.value,),
             ).fetchone()
-        for row in token_rows:
-            weight = row["weight"]
-            known_weight += weight
-            known_count += 1
-            snippet_ids = array(_SNIPPET_ID_TYPECODE)
-            snippet_ids.frombytes(row["snippet_ids"])
-            for snippet_id in snippet_ids:
-                shared_weights[snippet_id] += weight
 
         # A token no snippet has weighs as much as one only a single snippet has.
         unknown_weight = math.log(1 + snippet_count)
-        code_weight = known_weight + (len(tokens) - known_count) * unknown_weight
+        unknown_count = len(tokens) - len(known_tokens)
+        code_weight = known_weight + unknown_count * unknown_weight
 
-        with self._reading() as db:
-            rows = db.execute(
-                """
-                SELECT id, full_name, tailwind_version, mode, weight
-                FROM structure_snippets
-                WHERE id IN (SELECT value FROM json_each(?))
-                """,
-                (json.dumps(list(shared_weights)),),
-            ).fetchall()
+        rows = self._structure_snippets(shared_weights)
 
         best: dict[str, CodeMatch] = {}
         for row in rows:
@@ -1181,6 +1180,112 @@ class TailwindPlus:
         for match in ranked[:limit]:
             match.similarity = round(match.similarity, 3)
         return ranked[:limit]
+
+    def find_components_in_code(
+        self,
+        code: Annotated[
+            str,
+            "HTML, JSX or Vue template code that may hold several components, such as a whole file",
+        ],
+        framework: Annotated[
+            Framework,
+            "The code's framework - 'html', 'react', or 'vue'",
+        ],
+    ) -> list[ContainedComponent]:
+        """Find the components that code was assembled from, clearest first,
+        each with its closest Tailwind version and mode.
+
+        The component explaining most of the code is found first, its tokens are
+        removed from the code, and the rest is searched again, until no
+        component has MIN_COMPONENT_COVERAGE of its token weight in what is
+        left. A component is ranked by the token weight it shares with the code
+        times the share of its own weight that is, so neither a large component
+        sharing common classes nor a tiny one wins over the one copied.
+        """
+        self._wait_until_open()
+        tokens = extract_structure(code, jsx=framework is Framework.REACT)
+        remaining = self._known_tokens(tokens, framework)
+        snippets = {
+            row["id"]: row
+            for row in self._structure_snippets(
+                {
+                    snippet_id
+                    for _, snippet_ids in remaining
+                    for snippet_id in snippet_ids
+                }
+            )
+        }
+
+        found: dict[str, ContainedComponent] = {}
+        while remaining:
+            shared_weights: dict[int, float] = defaultdict(float)
+            for weight, snippet_ids in remaining:
+                for snippet_id in snippet_ids:
+                    shared_weights[snippet_id] += weight
+
+            candidates = [
+                (shared_weight / snippets[snippet_id]["weight"], snippet_id)
+                for snippet_id, shared_weight in shared_weights.items()
+                if snippets[snippet_id]["full_name"] not in found
+            ]
+            if not candidates:
+                break
+            coverage, best_id = max(
+                candidates,
+                # Ties go to the lowest id, so results do not vary between calls.
+                key=lambda candidate: (
+                    candidate[0] * shared_weights[candidate[1]],
+                    -candidate[1],
+                ),
+            )
+            if coverage < MIN_COMPONENT_COVERAGE:
+                break
+
+            snippet = snippets[best_id]
+            found[snippet["full_name"]] = ContainedComponent(
+                full_name=snippet["full_name"],
+                tailwind_version=TailwindVersion(snippet["tailwind_version"]),
+                mode=Mode(snippet["mode"]),
+                coverage=round(coverage, 3),
+            )
+            remaining = [
+                (weight, snippet_ids)
+                for weight, snippet_ids in remaining
+                if best_id not in snippet_ids
+            ]
+        return list(found.values())
+
+    def _known_tokens(
+        self, tokens: Iterable[str], framework: Framework
+    ) -> list[tuple[float, array]]:
+        """Return the weight and snippet ids of each token some snippet of the
+        framework has."""
+        with self._reading() as db:
+            rows = db.execute(
+                """
+                SELECT weight, snippet_ids FROM structure_tokens
+                WHERE framework = ? AND token IN (SELECT value FROM json_each(?))
+                """,
+                (framework.value, json.dumps(sorted(tokens))),
+            ).fetchall()
+        known_tokens = []
+        for row in rows:
+            snippet_ids = array(_SNIPPET_ID_TYPECODE)
+            snippet_ids.frombytes(row["snippet_ids"])
+            known_tokens.append((row["weight"], snippet_ids))
+        return known_tokens
+
+    def _structure_snippets(self, snippet_ids: Iterable[int]) -> list[sqlite3.Row]:
+        """Return the structure index's rows of the given snippets."""
+        with self._reading() as db:
+            return db.execute(
+                """
+                SELECT id, full_name, tailwind_version, mode, weight
+                FROM structure_snippets
+                WHERE id IN (SELECT value FROM json_each(?))
+                """,
+                (json.dumps(list(snippet_ids)),),
+            ).fetchall()
 
     def component_name_levels(self, parent_levels: list[str]) -> list[str]:
         """Return the distinct name levels directly below the given parent levels.
