@@ -41,12 +41,17 @@ Anything other than `0	0` aborts the release.  Commits ahead of the remote mean 
 nobody else has; commits behind mean releasing without work already on the remote.  Say which side
 is out of sync and stop.  Pushing or pulling on the user's behalf is their call, not the skill's.
 
-The tests must pass on the commit being released.  CI runs them on Linux, macOS and Windows for
-every push to `development`; check the latest run for `HEAD` before going further:
+The tests must pass on the commit being released.  CI runs them on Linux, macOS and Windows for each
+push to `development`, unless the push changes only the documentation files listed under
+`paths-ignore` in `.github/workflows/tests.yml`.  Find the latest run, and what has changed since:
 
 ```bash
-gh run list --branch development --commit "$(git rev-parse HEAD)" --json conclusion,status
+gh run list --branch development --workflow tests.yml --limit 1 --json headSha,conclusion,status
+git diff --name-only <headSha> HEAD
 ```
+
+The second command must list nothing, or only files under `paths-ignore`.  Any other file means that
+the commit being released was not tested.  In that case, wait for its run, or abort if it has none.
 
 A run that failed aborts the release.  A run still in progress means waiting for it.  Say which, and
 stop until it has passed.
