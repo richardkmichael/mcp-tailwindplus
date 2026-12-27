@@ -179,6 +179,14 @@ client completes a resource URI, these values are offered first, so accepting th
 for each fills in the project's settings. The server's instructions also name them, so the model
 uses them when retrieving components. eCommerce components still use mode `none`.
 
+### Updating the data file
+
+A running server moves to a new data file without a restart, whether the file is replaced or a
+symbolic link to it is changed. The first call after the change starts the move, and calls use the
+previous data until the new data is ready, which takes a few seconds the first time. If the new file
+is invalid, the server keeps the previous data, and `list_tailwindplus_information` reports the
+problem.
+
 ## Available Tools
 
 1. `list_component_names` - List component names, all or those under a branch such as

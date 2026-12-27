@@ -12,6 +12,7 @@ from array import array
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from multiprocessing.connection import Connection
+from pathlib import Path
 
 import pytest
 
@@ -631,6 +632,21 @@ class TestFindComponentsInCode:
         )
 
 
+def _cache_path(data_file: str, cache_dir: str) -> str:
+    """The path of the cache of a data file's current version."""
+    return TailwindPlus._get_cache_path(
+        tailwind_plus._DataFileVersion.of(data_file), cache_dir
+    )
+
+
+def _wait_for(condition) -> None:
+    """Wait for a condition that a thread of the server makes true."""
+    deadline = time.monotonic() + 30
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
 class TestSQLiteCache:
     """Test SQLite cache creation, reuse, and rebuild."""
 
@@ -669,7 +685,7 @@ class TestSQLiteCache:
 
         def contents(cache_dir):
             with TailwindPlus(data_file, cache_dir=str(cache_dir)) as tailwind_plus:
-                with tailwind_plus._reading() as db:
+                with tailwind_plus._current_cache().reading() as db:
                     return {
                         "token snippets": sorted(token_snippets(db)),
                         **{
@@ -684,34 +700,56 @@ class TestSQLiteCache:
 
         assert parallel == serial
 
-    def test_data_file_replaced_during_build_is_rebuilt_next(
-        self, data_file, tmp_path, monkeypatch
+    def test_data_file_replaced_while_read_is_read_again(
+        self, sample_data, data_file, tmp_path, monkeypatch
     ):
-        """A data file replaced after it is read leaves a cache recording the
-        file as read, so the next start rebuilds it."""
+        """A data file replaced while it is read is not stored as the version
+        it was; its new version is built instead."""
         read_data_file = TailwindPlus._read_data_file
+        reads = []
 
         def read_then_replace(path):
             read = read_data_file(path)
-            with open(path, "a") as file:
-                file.write(" ")
+            if not reads:
+                with open(path, "w") as file:
+                    json.dump({**sample_data, "version": "replaced"}, file)
+            reads.append(path)
             return read
 
         monkeypatch.setattr(
             TailwindPlus, "_read_data_file", staticmethod(read_then_replace)
         )
-        cache_dir = str(tmp_path / "cache")
-        TailwindPlus(data_file, cache_dir=cache_dir).close()
+        cache_dir = tmp_path / "cache"
+        with TailwindPlus(data_file, cache_dir=str(cache_dir)) as tp:
+            assert tp.version == "replaced"
 
-        cache_path = TailwindPlus._get_cache_path(data_file, cache_dir)
-        assert TailwindPlus._cache_is_stale(cache_path, data_file)
+        assert len(reads) == 2
+        assert [str(path) for path in cache_dir.glob("*.db")] == [
+            _cache_path(data_file, str(cache_dir))
+        ]
+
+    def test_data_file_path_keeps_its_letter_case(self, sample_data, tmp_path):
+        """Windows can have directories that tell letter case apart, so the
+        data file is opened by its path as it is spelled."""
+        data_file = tmp_path / "Data" / "Components.json"
+        data_file.parent.mkdir()
+        data_file.write_text(json.dumps(sample_data))
+        cache_dir = str(tmp_path / "cache")
+        TailwindPlus(str(data_file), cache_dir=cache_dir).close()
+
+        version = tailwind_plus._DataFileVersion.of(str(data_file))
+        assert version.path == os.path.realpath(data_file)
+        assert (
+            TailwindPlus._cache_data_file(_cache_path(str(data_file), cache_dir))
+            == version.path
+        )
 
     def test_build_removes_files_of_killed_builds(self, data_file, tmp_path):
         """A build killed before it could clean up leaves its partial file;
         the next build removes it."""
         cache_dir = tmp_path / "cache"
         cache_dir.mkdir()
-        cache_path = TailwindPlus._get_cache_path(data_file, str(cache_dir))
+        cache_path = _cache_path(data_file, str(cache_dir))
         killed_build = cache_dir / f"{os.path.basename(cache_path)}.x1y2z3.building"
         killed_build.write_bytes(b"partial")
 
@@ -720,36 +758,34 @@ class TestSQLiteCache:
         assert not killed_build.exists()
         assert os.path.exists(cache_path)
 
-    def test_build_removes_stale_caches(self, sample_data, tmp_path):
+    def test_build_removes_old_caches(self, sample_data, tmp_path):
         """A build removes the caches of data files that are gone or have
-        changed, with their partial build files, and keeps those of unchanged
-        data files. A gone data file's lock file is removed too, while a
-        changed one's is kept for the cache's rebuild."""
-        cache_dir = str(tmp_path / "cache")
+        changed, with their lock files and partial build files, also when no
+        cache was built, and keeps those of unchanged data files."""
+        cache_dir = tmp_path / "cache"
         data_files = {}
         for name in ("gone", "changed", "unchanged", "current"):
             data_files[name] = tmp_path / f"{name}.json"
             data_files[name].write_text(json.dumps(sample_data))
+        old_caches = {}
         for name in ("gone", "changed", "unchanged"):
-            TailwindPlus(str(data_files[name]), cache_dir=cache_dir).close()
-
-        def cache_path(name):
-            return TailwindPlus._get_cache_path(str(data_files[name]), cache_dir)
-
-        killed_build = f"{cache_path('gone')}.x1y2z3.building"
-        open(killed_build, "w").close()
+            TailwindPlus(str(data_files[name]), cache_dir=str(cache_dir)).close()
+            old_caches[name] = _cache_path(str(data_files[name]), str(cache_dir))
+        open(f"{old_caches['gone']}.x1y2z3.building", "w").close()
+        never_built = cache_dir / "tailwindplus_components_cache_0123456789abcdef.db"
+        for suffix in (".lock", ".x1y2z3.building"):
+            open(f"{never_built}{suffix}", "w").close()
         data_files["gone"].unlink()
         data_files["changed"].write_text(json.dumps(sample_data) + " ")
 
-        TailwindPlus(str(data_files["current"]), cache_dir=cache_dir).close()
+        TailwindPlus(str(data_files["current"]), cache_dir=str(cache_dir)).close()
 
-        assert not os.path.exists(cache_path("gone"))
-        assert not os.path.exists(killed_build)
-        assert not os.path.exists(f"{cache_path('gone')}.lock")
-        assert not os.path.exists(cache_path("changed"))
-        assert os.path.exists(f"{cache_path('changed')}.lock")
-        assert os.path.exists(cache_path("unchanged"))
-        assert os.path.exists(cache_path("current"))
+        current_cache = _cache_path(str(data_files["current"]), str(cache_dir))
+        assert {str(path) for path in cache_dir.iterdir()} == {
+            path
+            for cache in (old_caches["unchanged"], current_cache)
+            for path in (cache, f"{cache}.lock")
+        }
 
     def test_spellings_of_a_data_file_path_share_a_cache(self, data_file, tmp_path):
         """Another spelling of the data file's path, through a symbolic link
@@ -762,9 +798,9 @@ class TestSQLiteCache:
             other_spelling = str(link)
         cache_dir = str(tmp_path / "cache")
 
-        assert TailwindPlus._get_cache_path(
-            other_spelling, cache_dir
-        ) == TailwindPlus._get_cache_path(data_file, cache_dir)
+        assert _cache_path(other_spelling, cache_dir) == _cache_path(
+            data_file, cache_dir
+        )
 
     @pytest.mark.skipif(
         sys.platform == "win32", reason="Symbolic links need privileges on Windows"
@@ -782,7 +818,7 @@ class TestSQLiteCache:
         link = tmp_path / "current.json"
         link.symlink_to(old)
         TailwindPlus(str(link), cache_dir=cache_dir).close()
-        old_cache = TailwindPlus._get_cache_path(str(old), cache_dir)
+        old_cache = _cache_path(str(old), cache_dir)
 
         link.unlink()
         link.symlink_to(new)
@@ -803,9 +839,7 @@ class TestSQLiteCache:
             data_files[name] = tmp_path / f"{name}.json"
             data_files[name].write_text(json.dumps(sample_data))
         TailwindPlus(str(data_files["data"]), cache_dir=str(cache_dir)).close()
-        cache_path = TailwindPlus._get_cache_path(
-            str(data_files["data"]), str(cache_dir)
-        )
+        cache_path = _cache_path(str(data_files["data"]), str(cache_dir))
         misnamed = cache_dir / "tailwindplus_components_cache_0123456789abcdef.db"
         shutil.copyfile(cache_path, misnamed)
         open(f"{misnamed}.lock", "w").close()
@@ -816,17 +850,17 @@ class TestSQLiteCache:
         assert not os.path.exists(f"{misnamed}.lock")
         assert os.path.exists(cache_path)
 
-    def test_stale_cache_that_cannot_be_removed_is_not_reported_removed(
+    def test_old_cache_that_cannot_be_removed_is_not_reported_removed(
         self, sample_data, tmp_path, monkeypatch, caplog
     ):
-        """A stale cache that cannot be removed, as on Windows while another
+        """An old cache that cannot be removed, as on Windows while another
         server has it open, is logged as kept, not as removed."""
         cache_dir = str(tmp_path / "cache")
         changed = tmp_path / "changed.json"
         changed.write_text(json.dumps(sample_data))
         TailwindPlus(str(changed), cache_dir=cache_dir).close()
+        changed_cache = _cache_path(str(changed), cache_dir)
         changed.write_text(json.dumps(sample_data) + " ")
-        changed_cache = TailwindPlus._get_cache_path(str(changed), cache_dir)
         current = tmp_path / "current.json"
         current.write_text(json.dumps(sample_data))
         remove = os.remove
@@ -841,18 +875,18 @@ class TestSQLiteCache:
             TailwindPlus(str(current), cache_dir=cache_dir).close()
 
         assert os.path.exists(changed_cache)
-        assert f"Stale cache {changed_cache} could not be removed" in caplog.text
-        assert f"Removed stale cache {changed_cache}" not in caplog.text
+        assert f"Old cache {changed_cache} could not be removed" in caplog.text
+        assert f"Removed old cache {changed_cache}" not in caplog.text
 
     def test_cache_being_built_is_not_removed(self, sample_data, tmp_path):
-        """A stale cache whose lock another server holds, while rebuilding it,
-        is kept."""
+        """A cache whose lock another server holds, while building it, is
+        kept."""
         cache_dir = str(tmp_path / "cache")
         changed = tmp_path / "changed.json"
         changed.write_text(json.dumps(sample_data))
         TailwindPlus(str(changed), cache_dir=cache_dir).close()
+        changed_cache = _cache_path(str(changed), cache_dir)
         changed.write_text(json.dumps(sample_data) + " ")
-        changed_cache = TailwindPlus._get_cache_path(str(changed), cache_dir)
         current = tmp_path / "current.json"
         current.write_text(json.dumps(sample_data))
 
@@ -979,29 +1013,11 @@ class TestSQLiteCache:
 
         assert [path.suffix for path in (tmp_path / "cache").iterdir()] == [".lock"]
 
-    def test_cache_that_cannot_be_replaced_names_the_cause(
+    def test_build_file_in_use_for_a_moment_becomes_the_cache(
         self, data_file, tmp_path, monkeypatch
     ):
-        """A build whose cache cannot be replaced, as on Windows while another
-        server has it open, fails naming the cause and leaves no partial
-        file."""
-
-        def refuse(source, destination):
-            raise PermissionError(13, "Access is denied", destination)
-
-        monkeypatch.setattr(os, "replace", refuse)
-        monkeypatch.setattr(tailwind_plus, "_FILE_IN_USE_RETRY_SECONDS", 0)
-        with pytest.raises(RuntimeError, match="another running server") as error:
-            TailwindPlus(data_file, cache_dir=str(tmp_path / "cache"))
-
-        assert isinstance(error.value.__cause__, PermissionError)
-        assert [path.suffix for path in (tmp_path / "cache").iterdir()] == [".lock"]
-
-    def test_cache_in_use_for_a_moment_is_replaced(
-        self, data_file, tmp_path, monkeypatch
-    ):
-        """A cache another program holds open for a moment, as antivirus does
-        on Windows, is replaced once it is released."""
+        """A build file another program holds open for a moment, as antivirus
+        does on Windows, is renamed to the cache once it is released."""
         replace = os.replace
         refusals = []
 
@@ -1108,7 +1124,7 @@ class TestSQLiteCache:
     def test_cache_file_is_created(self, data_file, tmp_path):
         """Test that a cache DB file is created on first instantiation."""
         cache_dir = str(tmp_path / "cache")
-        cache_path = TailwindPlus._get_cache_path(data_file, cache_dir)
+        cache_path = _cache_path(data_file, cache_dir)
         import os
 
         assert not os.path.exists(cache_path)
@@ -1122,7 +1138,10 @@ class TestSQLiteCache:
         with TailwindPlus(data_file, cache_dir=str(tmp_path)) as tp:
             assert tp.list_component_names()
 
-        with pytest.raises(sqlite3.ProgrammingError), tp._reading() as db:
+        with (
+            pytest.raises(sqlite3.ProgrammingError),
+            tp._current_cache().reading() as db,
+        ):
             db.execute("SELECT 1")
 
     def test_concurrent_reads(self, tailwind_plus_instance):
@@ -1177,51 +1196,15 @@ class TestSQLiteCache:
 
             assert len(opened) == connections_when_open
 
-    @pytest.mark.parametrize(
-        "change",
-        [
-            pytest.param(
-                "removed",
-                marks=pytest.mark.skipif(
-                    sys.platform == "win32", reason="Windows removes no open file"
-                ),
-            ),
-            "replaced",
-        ],
-    )
-    def test_open_cache_survives_its_file_changing(
-        self, data_file, sample_data, tmp_path, change
-    ):
-        """Another server may remove the cache, or rebuild it for a changed
-        data file; an open instance keeps reading the cache it opened. Windows
-        replaces no open file, so there the rebuild fails, naming the cause."""
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows removes no open file")
+    def test_open_cache_survives_its_removal(self, data_file, tmp_path):
+        """Another server may remove the cache; an open instance keeps reading
+        the cache it opened."""
         cache_dir = str(tmp_path / "cache")
         with TailwindPlus(data_file, cache_dir=cache_dir) as tailwind_plus:
-            cache_path = TailwindPlus._get_cache_path(data_file, cache_dir)
-            if change == "removed":
-                os.remove(cache_path)
-            else:
-                del sample_data["tailwindplus"]["Ecommerce"]
-                with open(data_file, "w") as file:
-                    json.dump(sample_data, file)
-                if sys.platform == "win32":
-                    with pytest.raises(RuntimeError, match="another running server"):
-                        TailwindPlus(data_file, cache_dir=cache_dir)
-                else:
-                    TailwindPlus(data_file, cache_dir=cache_dir).close()
+            os.remove(_cache_path(data_file, cache_dir))
 
-            # A new thread, as FastMCP's worker threads come and go.
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                found = pool.submit(tailwind_plus.search_component_names, "purchased")
-                component = pool.submit(
-                    tailwind_plus.get_component_by_full_name,
-                    "Ecommerce.Product Lists.Simple",
-                    Framework.HTML,
-                    TailwindVersion.V4,
-                    Mode.NONE,
-                )
-                assert found.result()
-                assert component.result()
+            assert tailwind_plus.search_component_names("purchased")
 
     @pytest.mark.skipif(sys.platform != "win32", reason="Windows UNC paths")
     def test_cache_on_a_unc_path(self, data_file, tmp_path):
@@ -1241,7 +1224,7 @@ class TestSQLiteCache:
         """The cache connection rejects writes but still serves reads."""
         with (
             pytest.raises(sqlite3.OperationalError),
-            tailwind_plus_instance._reading() as db,
+            tailwind_plus_instance._current_cache().reading() as db,
         ):
             db.execute("CREATE TABLE should_not_exist (x)")
 
@@ -1255,7 +1238,7 @@ class TestSQLiteCache:
 
         # First instantiation builds the cache
         TailwindPlus(data_file, cache_dir=cache_dir).close()
-        cache_path = TailwindPlus._get_cache_path(data_file, cache_dir)
+        cache_path = _cache_path(data_file, cache_dir)
         first_mtime = os.stat(cache_path).st_mtime
 
         # Second instantiation should reuse
@@ -1266,73 +1249,290 @@ class TestSQLiteCache:
             assert instance2.version == "test-2025-07-15"
             assert len(instance2.list_component_names()) == 4
 
-    def test_cache_rebuilds_on_data_change(self, sample_data, data_file, tmp_path):
-        """Test that modified data file triggers cache rebuild."""
-        import os
-        import time
-
+    def test_changed_data_file_gets_another_cache(
+        self, sample_data, data_file, tmp_path
+    ):
+        """A change of the data file's size or of its modification time names
+        another cache, and the next start builds it."""
         cache_dir = str(tmp_path / "cache")
-
-        # First instantiation builds the cache
         TailwindPlus(data_file, cache_dir=cache_dir).close()
-        cache_path = TailwindPlus._get_cache_path(data_file, cache_dir)
-        first_mtime = os.stat(cache_path).st_mtime
+        first_cache = _cache_path(data_file, cache_dir)
 
-        # Modify the data file (change version)
-        time.sleep(0.05)  # Ensure filesystem mtime changes
+        os.utime(data_file, ns=(0, 0))
+        assert _cache_path(data_file, cache_dir) != first_cache
+
         sample_data["version"] = "test-2025-07-16-updated"
         with open(data_file, "w") as f:
             json.dump(sample_data, f)
-
-        # Second instantiation should rebuild cache
         with TailwindPlus(data_file, cache_dir=cache_dir) as instance2:
-            second_mtime = os.stat(cache_path).st_mtime
-
-            assert second_mtime > first_mtime
             assert instance2.version == "test-2025-07-16-updated"
 
-    def test_cache_staleness_detects_size_change(
-        self, sample_data, data_file, tmp_path
+    def test_cache_of_another_format_is_removed(self, data_file, tmp_path, monkeypatch):
+        """A cache of another format is not used, and is removed."""
+        cache_dir = str(tmp_path / "cache")
+        with monkeypatch.context() as older:
+            older.setattr(tailwind_plus, "CACHE_FORMAT", "3")
+            TailwindPlus(data_file, cache_dir=cache_dir).close()
+            older_cache = _cache_path(data_file, cache_dir)
+
+        with TailwindPlus(data_file, cache_dir=cache_dir) as tp:
+            assert tp.list_component_names()
+
+        assert _cache_path(data_file, cache_dir) != older_cache
+        assert not os.path.exists(older_cache)
+
+    def test_unreadable_cache_is_rebuilt(self, data_file, tmp_path):
+        cache_dir = str(tmp_path / "cache")
+        TailwindPlus(data_file, cache_dir=cache_dir).close()
+        Path(_cache_path(data_file, cache_dir)).write_bytes(b"not a database" * 100)
+
+        with TailwindPlus(data_file, cache_dir=cache_dir) as tp:
+            assert tp.list_component_names()
+
+    @pytest.mark.skipif(fcntl is None, reason="Windows removes no open file")
+    def test_lock_on_a_removed_file_is_taken_again(self, tmp_path, monkeypatch):
+        """A lock taken on a lock file that another server removed meanwhile
+        excludes no one, so it is taken again on a new file."""
+        cache_path = str(tmp_path / "cache.db")
+        flock = fcntl.flock
+        locked = []
+
+        def remove_then_flock(file, operation):
+            if not locked:
+                os.remove(f"{cache_path}.lock")
+            locked.append(file.name)
+            flock(file, operation)
+
+        monkeypatch.setattr(fcntl, "flock", remove_then_flock)
+        with tailwind_plus._build_lock(cache_path):
+            with tailwind_plus._build_lock(cache_path, wait=False) as second:
+                assert not second
+
+        assert len(locked) == 3
+
+
+@pytest.mark.parametrize("build_in_background", [False, True])
+class TestDataFileChange:
+    """Test moving a running server to the cache of a changed data file."""
+
+    @pytest.fixture
+    def removed_before_opening(self, monkeypatch):
+        """Remove the next cache just before it is opened, as another server
+        may."""
+
+        class RemovedCache(tailwind_plus._OpenCache):
+            removed = []
+
+            def __init__(self, path):
+                if not self.removed:
+                    self.removed.append(path)
+                    os.remove(path)
+                super().__init__(path)
+
+        def remove_next():
+            monkeypatch.setattr(tailwind_plus, "_OpenCache", RemovedCache)
+            return RemovedCache.removed
+
+        return remove_next
+
+    @pytest.mark.parametrize("built_before", [False, True])
+    def test_cache_removed_before_the_first_opening_is_rebuilt(
+        self,
+        data_file,
+        tmp_path,
+        build_in_background,
+        built_before,
+        removed_before_opening,
     ):
-        """Test that cache detects file size changes."""
         cache_dir = str(tmp_path / "cache")
+        if built_before:
+            TailwindPlus(data_file, cache_dir=cache_dir).close()
+        removed = removed_before_opening()
 
-        TailwindPlus(data_file, cache_dir=cache_dir).close()
-        cache_path = TailwindPlus._get_cache_path(data_file, cache_dir)
+        with TailwindPlus(
+            data_file, cache_dir=cache_dir, build_in_background=build_in_background
+        ) as tp:
+            assert tp.list_component_names()
 
-        # The cache should not be stale
-        assert not TailwindPlus._cache_is_stale(cache_path, data_file)
+        assert removed
 
-        # Write different-sized content (add extra whitespace to change size)
-        with open(data_file, "w") as f:
-            json.dump(sample_data, f, indent=4)
+    def test_cache_removed_before_a_move_is_rebuilt(
+        self,
+        sample_data,
+        data_file,
+        tmp_path,
+        build_in_background,
+        removed_before_opening,
+    ):
+        with TailwindPlus(
+            data_file,
+            cache_dir=str(tmp_path / "cache"),
+            build_in_background=build_in_background,
+        ) as tp:
+            assert tp.version == "test-2025-07-15"
+            removed = removed_before_opening()
+            self._change(sample_data, data_file, "new")
 
-        # Now cache should be stale due to size change
-        assert TailwindPlus._cache_is_stale(cache_path, data_file)
+            _wait_for(lambda: tp.version == "new")
+            assert "update_error" not in tp.list_tailwindplus_information()
 
-    @pytest.mark.parametrize("older_format", [None, "3"])
-    def test_cache_from_older_format_is_stale(self, data_file, tmp_path, older_format):
-        """A cache built before the current cache format is rebuilt, whether
-        it records no format, as caches from 2.x do, or an older one."""
+        assert removed
+
+    def test_change_is_tried_again_when_no_thread_can_start(
+        self, sample_data, data_file, tmp_path, build_in_background, monkeypatch
+    ):
+        with TailwindPlus(
+            data_file,
+            cache_dir=str(tmp_path / "cache"),
+            build_in_background=build_in_background,
+        ) as tp:
+            assert tp.version == "test-2025-07-15"
+            self._change(sample_data, data_file, "new")
+
+            def refuse(thread):
+                raise RuntimeError("can't start new thread")
+
+            with monkeypatch.context() as threadless:
+                threadless.setattr(threading.Thread, "start", refuse)
+                assert tp.version == "test-2025-07-15"
+
+            _wait_for(lambda: tp.version == "new")
+
+    def _change(self, sample_data, data_file, version):
+        sample_data["version"] = version
+        # Replaced at once, as a reader could otherwise find it half written.
+        with open(f"{data_file}.new", "w") as file:
+            json.dump(sample_data, file)
+        os.replace(f"{data_file}.new", data_file)
+
+    def test_calls_move_to_the_new_data(
+        self, sample_data, data_file, tmp_path, build_in_background
+    ):
+        """Calls return the previous data while the new cache is built, then
+        the new data, and the previous cache is removed."""
         cache_dir = str(tmp_path / "cache")
-        TailwindPlus(data_file, cache_dir=cache_dir).close()
-        cache_path = TailwindPlus._get_cache_path(data_file, cache_dir)
+        with TailwindPlus(
+            data_file, cache_dir=cache_dir, build_in_background=build_in_background
+        ) as tp:
+            old_cache = _cache_path(data_file, cache_dir)
+            assert tp.search_component_names("purchased")
+            del sample_data["tailwindplus"]["Ecommerce"]
+            self._change(sample_data, data_file, "new")
 
-        db = sqlite3.connect(cache_path)
-        db.execute("DELETE FROM metadata WHERE key = 'cache_format'")
-        if older_format is not None:
-            db.execute(
-                "INSERT INTO metadata (key, value) VALUES ('cache_format', ?)",
-                (older_format,),
+            with tailwind_plus._build_lock(_cache_path(data_file, cache_dir)):
+                # The build waits for the lock.
+                for _ in range(3):
+                    assert tp.version == "test-2025-07-15"
+                    assert tp.search_component_names("purchased")
+
+            _wait_for(lambda: tp.version == "new")
+            assert tp.search_component_names("purchased") == []
+            _wait_for(lambda: not os.path.exists(old_cache))
+
+    def test_call_in_progress_finishes_on_the_previous_cache(
+        self, sample_data, data_file, tmp_path, build_in_background
+    ):
+        with TailwindPlus(
+            data_file,
+            cache_dir=str(tmp_path / "cache"),
+            build_in_background=build_in_background,
+        ) as tp:
+            cache = tp._current_cache()
+            self._change(sample_data, data_file, "new")
+            _wait_for(lambda: tp.version == "new")
+
+            assert cache.version == "test-2025-07-15"
+            with cache.reading() as db:
+                [(count,)] = db.execute("SELECT COUNT(*) FROM snippets")
+            assert count
+
+    def test_invalid_data_file_keeps_the_previous_data(
+        self, sample_data, data_file, tmp_path, build_in_background, caplog
+    ):
+        """An invalid new data file, such as one still being written, is tried
+        once and reported, and the next valid one is used."""
+        with TailwindPlus(
+            data_file,
+            cache_dir=str(tmp_path / "cache"),
+            build_in_background=build_in_background,
+        ) as tp:
+            assert "update_error" not in tp.list_tailwindplus_information()
+            with open(data_file, "w") as file:
+                file.write('{"version": ')
+
+            _wait_for(lambda: "update_error" in tp.list_tailwindplus_information())
+            information = tp.list_tailwindplus_information()
+            assert "JSONDecodeError" in information["update_error"] or (
+                "Expecting value" in information["update_error"]
             )
-        db.commit()
-        db.close()
+            assert information["version"] == "test-2025-07-15"
+            assert caplog.text.count("still serving the previous data") == 1
 
-        assert TailwindPlus._cache_is_stale(cache_path, data_file)
+            self._change(sample_data, data_file, "new")
+            _wait_for(lambda: tp.version == "new")
+            assert "update_error" not in tp.list_tailwindplus_information()
 
-    def test_missing_cache_is_stale(self, data_file):
-        """Test that a non-existent cache path is considered stale."""
-        assert TailwindPlus._cache_is_stale("/nonexistent/path.db", data_file)
+    def test_missing_data_file_keeps_the_previous_data(
+        self, data_file, tmp_path, build_in_background
+    ):
+        with TailwindPlus(
+            data_file,
+            cache_dir=str(tmp_path / "cache"),
+            build_in_background=build_in_background,
+        ) as tp:
+            assert tp.list_component_names()
+            os.remove(data_file)
+
+            assert tp.list_component_names()
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Symbolic links need privileges on Windows"
+    )
+    def test_link_to_another_data_file(
+        self, sample_data, data_file, tmp_path, build_in_background
+    ):
+        """A link pointed at a newly downloaded data file is a change."""
+        new = tmp_path / "new.json"
+        new.write_text(json.dumps({**sample_data, "version": "new"}))
+        link = tmp_path / "latest.json"
+        link.symlink_to(data_file)
+        with TailwindPlus(
+            str(link),
+            cache_dir=str(tmp_path / "cache"),
+            build_in_background=build_in_background,
+        ) as tp:
+            assert tp.version == "test-2025-07-15"
+            link.unlink()
+            link.symlink_to(new)
+
+            _wait_for(lambda: tp.version == "new")
+
+    def test_two_servers_move_to_the_new_data(
+        self, sample_data, data_file, tmp_path, build_in_background
+    ):
+        """Each server moves by itself, and the last to move leaves only the
+        new cache."""
+        cache_dir = tmp_path / "cache"
+        servers = [
+            TailwindPlus(
+                data_file,
+                cache_dir=str(cache_dir),
+                build_in_background=build_in_background,
+            )
+            for _ in range(2)
+        ]
+        for server in servers:
+            assert server.version == "test-2025-07-15"
+        self._change(sample_data, data_file, "new")
+
+        for server in servers:
+            _wait_for(lambda server=server: server.version == "new")
+        for server in servers:
+            server.close()
+
+        assert [str(path) for path in cache_dir.glob("*.db")] == [
+            _cache_path(data_file, str(cache_dir))
+        ]
 
 
 def _start_watching_child(alive: Connection) -> None:
@@ -1498,19 +1698,27 @@ class TestErrorHandling:
     def test_suggestions_for_component_name(self, tailwind_plus_instance):
         """Test the suggestions helper function."""
         # Test with a partial match that should find suggestions
-        suggestions = tailwind_plus_instance._suggestions_for_component_name("Forms")
+        suggestions = (
+            tailwind_plus_instance._current_cache().suggestions_for_component_name(
+                "Forms"
+            )
+        )
         assert len(suggestions) > 0
         assert all("Forms" in suggestion for suggestion in suggestions)
 
         # Test with no matches
-        suggestions = tailwind_plus_instance._suggestions_for_component_name(
-            "nonexistent"
+        suggestions = (
+            tailwind_plus_instance._current_cache().suggestions_for_component_name(
+                "nonexistent"
+            )
         )
         assert len(suggestions) == 0
 
         # Test max_suggestions parameter
-        suggestions = tailwind_plus_instance._suggestions_for_component_name(
-            "Application", max_suggestions=2
+        suggestions = (
+            tailwind_plus_instance._current_cache().suggestions_for_component_name(
+                "Application", max_suggestions=2
+            )
         )
         assert len(suggestions) <= 2
 

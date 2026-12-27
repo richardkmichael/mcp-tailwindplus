@@ -22,7 +22,7 @@ from enum import Enum
 from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
 from pathlib import Path
-from typing import Annotated, BinaryIO
+from typing import Annotated, BinaryIO, NamedTuple
 
 try:
     import fcntl
@@ -89,6 +89,14 @@ _LOCK_RETRY_SECONDS = 0.1
 # often, for this long; other programs hold files open for a moment.
 _FILE_IN_USE_RETRY_INTERVAL_SECONDS = 0.05
 _FILE_IN_USE_RETRY_SECONDS = 2.0
+
+# Opening a cache is tried this often when another server removes the cache
+# first, or the data file changes meanwhile; both take effect in moments.
+_OPEN_ATTEMPTS = 5
+
+# A lock file found removed is locked again at most this often, in case a
+# filesystem never reports the same file twice.
+_LOCK_ATTEMPTS = 100
 
 # Marks the matched terms of a description in search queries.
 _MATCH_START, _MATCH_END = "\x02", "\x03"
@@ -212,6 +220,189 @@ class ComponentNotFoundError(Exception):
         super().__init__(message)
 
 
+class _DataFileVersion(NamedTuple):
+    """A version of a data file: a change to the file, or to a symbolic link
+    in its path, makes another."""
+
+    path: str
+    size: int
+    mtime_ns: int
+
+    @classmethod
+    def of(cls, data_file: str) -> "_DataFileVersion":
+        """Return a data file's current version, raising OSError if it cannot
+        be read.
+
+        The path is resolved, so that each spelling of it names the same file:
+        through a symbolic link and, on Windows, with a short name.
+        """
+        path = os.path.realpath(data_file)
+        stat = os.stat(path)
+        return cls(path, stat.st_size, stat.st_mtime_ns)
+
+
+class _OpenCache:
+    """A cache open for reading: its connections, metadata and component names.
+
+    A cache file never changes once built, so everything read from one open
+    cache is consistent. Its connections close when nothing refers to it any
+    more, so a call that keeps a reference can finish on a cache the server
+    has moved on from.
+    """
+
+    def __init__(self, path: str) -> None:
+        self._connections: list[sqlite3.Connection] = []
+        self._idle_connections: queue.SimpleQueue[sqlite3.Connection] = (
+            queue.SimpleQueue()
+        )
+        for _ in range(_READ_CONNECTIONS):
+            db = TailwindPlus._connect_readonly(path)
+            self._connections.append(db)
+            self._idle_connections.put(db)
+
+        with self.reading() as db:
+            rows = db.execute("SELECT key, value FROM metadata").fetchall()
+            name_rows = db.execute("SELECT DISTINCT full_name FROM snippets").fetchall()
+        metadata = {row["key"]: row["value"] for row in rows}
+        self.version = metadata["version"]
+        self.downloaded_at = metadata["downloaded_at"]
+        self.component_count = int(metadata["component_count"])
+        self.download_duration = metadata["download_duration"]
+        self.downloader_version = metadata["downloader_version"]
+        self.component_names = {row["full_name"] for row in name_rows}
+
+    @contextmanager
+    def reading(self) -> Iterator[sqlite3.Connection]:
+        """Lend the caller one of the cache's read-only connections.
+
+        FastMCP runs tool calls in worker threads. The sqlite3 module reuses a
+        connection's prepared statements, so calls sharing a connection at once
+        can step the same statement and return each other's rows; each call
+        borrows a connection of its own, waiting if all are lent. The
+        connections are opened once, so their number stays fixed however many
+        threads call, and on POSIX they keep reading the cache file they opened
+        even if another server removes it. Windows removes no file that is
+        open.
+        """
+        db = self._idle_connections.get()
+        try:
+            yield db
+        finally:
+            self._idle_connections.put(db)
+
+    def close(self) -> None:
+        for db in self._connections:
+            db.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+    def snippet(
+        self,
+        full_name: str,
+        framework: Framework,
+        tailwind_version: TailwindVersion,
+        mode: Mode,
+    ) -> dict | None:
+        """Retrieve a single snippet."""
+        with self.reading() as db:
+            row = db.execute(
+                """
+                SELECT snippets.*, previews.html AS preview
+                FROM snippets JOIN previews ON previews.id = snippets.preview_id
+                WHERE full_name=? AND framework=? AND tailwind_version=? AND mode=?
+                """,
+                (full_name, framework.value, tailwind_version.value, mode.value),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def suggestions_for_component_name(
+        self, name: str, *, max_suggestions: int | None = None
+    ) -> list[str]:
+        """Generate component name suggestions based on partial matches."""
+        name_parts = name.lower().split(".")
+
+        suggestions = [
+            comp_name
+            for comp_name in self.component_names
+            if any(part in comp_name.lower() for part in name_parts)
+        ]
+
+        return suggestions if max_suggestions is None else suggestions[:max_suggestions]
+
+    def known_tokens(
+        self, tokens: Iterable[str], framework: Framework
+    ) -> list[tuple[float, array]]:
+        """Return the weight and snippet ids of each token some snippet of the
+        framework has."""
+        with self.reading() as db:
+            rows = db.execute(
+                """
+                SELECT weight, snippet_ids FROM structure_tokens
+                WHERE framework = ? AND token IN (SELECT value FROM json_each(?))
+                """,
+                (framework.value, json.dumps(sorted(tokens))),
+            ).fetchall()
+        known_tokens = []
+        for row in rows:
+            snippet_ids = array(_SNIPPET_ID_TYPECODE)
+            snippet_ids.frombytes(row["snippet_ids"])
+            known_tokens.append((row["weight"], snippet_ids))
+        return known_tokens
+
+    def structure_snippets(self, snippet_ids: Iterable[int]) -> list[sqlite3.Row]:
+        """Return the structure index's rows of the given snippets."""
+        with self.reading() as db:
+            return db.execute(
+                """
+                SELECT id, full_name, tailwind_version, mode, weight
+                FROM structure_snippets
+                WHERE id IN (SELECT value FROM json_each(?))
+                """,
+                (json.dumps(list(snippet_ids)),),
+            ).fetchall()
+
+
+class _BuildProcess:
+    """A separate process building a cache, whose memory is returned to the
+    system when it exits."""
+
+    def __init__(self, data_file: str, cache_path: str) -> None:
+        """Start the process and wait for it to report that the data file is
+        valid, raising an error naming the cause if it is not."""
+        context = multiprocessing.get_context("spawn")
+        self._reports, report_sender = context.Pipe(duplex=False)
+        # Not a daemon: a server stopping mid-build waits for the cache.
+        self._process = context.Process(
+            target=_build_in_process,
+            args=(data_file, cache_path, report_sender),
+            name="TailwindPlus cache build",
+        )
+        self._process.start()
+        report_sender.close()
+        try:
+            self._receive_report()
+        except Exception:
+            self.join()
+            raise
+
+    def wait_until_built(self) -> None:
+        """Wait for the process to report the cache built, raising an error
+        naming the cause if it failed."""
+        self._receive_report()
+
+    def join(self) -> None:
+        """Wait for the process to exit, which it does a while after it
+        reports the cache built, as it frees its memory and stops its
+        workers."""
+        self._process.join()
+
+    def _receive_report(self) -> None:
+        error = _receive_build_report(self._reports, self._process)
+        if error is not None:
+            raise error
+
+
 class TailwindPlus:
     def __init__(
         self,
@@ -219,43 +410,72 @@ class TailwindPlus:
         cache_dir: str | None = None,
         build_in_background: bool = False,
     ):
-        """Open the cache of a data file, building it first if it is missing or
-        stale.
+        """Open the cache of a data file, building it first if it is missing.
 
         The data file is read and checked before building, so an unreadable
         or unsupported data file raises here. With build_in_background, the
         cache is then built by a separate process, whose memory is returned to
         the system when it exits, and methods wait for it; if the build fails,
         they raise an error naming its cause.
+
+        When the data file changes, the next call finds it changed and starts
+        moving to the cache of its new version in a thread, building it if
+        needed. Calls read the previous version until then, and go on reading
+        it if the new version is invalid.
         """
-        self._init_state(self._get_cache_path(data_file, cache_dir))
-
-        if not self._cache_is_stale(self._cache_path, data_file):
-            self._open_cache()
-        elif build_in_background:
-            self._start_build_process(data_file)
-        else:
-            self._build(data_file)
-            self._open_cache()
-
-    def _init_state(self, cache_path: str) -> None:
-        self._cache_path = cache_path
-        self._build_db: sqlite3.Connection | None = None
-        self._read_connections: list[sqlite3.Connection] = []
-        self._idle_read_connections: queue.SimpleQueue[sqlite3.Connection] = (
-            queue.SimpleQueue()
-        )
+        self._data_file = os.path.abspath(data_file)
+        self._cache_dir = cache_dir or user_cache_dir("mcp-tailwindplus")
+        self._build_in_background = build_in_background
+        self._cache: _OpenCache | None = None
+        self._error: Exception | None = None
+        self._closed = False
+        # Set once the first cache is open or its build has failed.
         self._opened = threading.Event()
-        self._open_error: BaseException | None = None
         self._open_callbacks: list[Callable[[], None]] = []
-        self._open_lock = threading.Lock()
+        self._opening_thread: threading.Thread | None = None
+        # Guards the attributes above against changes in several threads.
+        self._lock = threading.Lock()
+
+        for attempts_left in reversed(range(_OPEN_ATTEMPTS)):
+            # The latest version opened, being opened, or found invalid.
+            self._data_file_version = version = _DataFileVersion.of(self._data_file)
+            try:
+                self._open_first(version)
+                return
+            except Exception as error:
+                if not attempts_left or not self._may_open_now(version, error):
+                    raise
+
+    def _open_first(self, version: _DataFileVersion) -> None:
+        """Open the first cache, or start opening it once a build process
+        reports the data file valid."""
+        cache_path = self._get_cache_path(version, self._cache_dir)
+        if self._cache_is_usable(cache_path):
+            self._use(_OpenCache(cache_path))
+        elif self._build_in_background:
+            self._start_opening(version, _BuildProcess(version.path, cache_path))
+        else:
+            self._builder(cache_path)._build(version.path)
+            self._use(_OpenCache(cache_path))
+            self._remove_old_caches(cache_path)
+
+    def _may_open_now(self, version: _DataFileVersion, error: Exception) -> bool:
+        """Check if opening a data file version failed for a cause that may be
+        gone: another server removed its cache first, or the data file changed
+        meanwhile."""
+        if isinstance(error, sqlite3.OperationalError):
+            return True
+        try:
+            return _DataFileVersion.of(self._data_file) != version
+        except OSError:
+            return False
 
     @classmethod
     def _builder(cls, cache_path: str) -> "TailwindPlus":
-        """Return an instance that builds the cache at a path, but has not
-        opened it."""
+        """Return an instance that only builds the cache at a path."""
         builder = cls.__new__(cls)
-        builder._init_state(cache_path)
+        builder._cache_path = cache_path
+        builder._build_db = None
         return builder
 
     def _build(
@@ -269,66 +489,87 @@ class TailwindPlus:
         read the file only once.
         """
         with _build_lock(self._cache_path):
-            if not self._cache_is_stale(self._cache_path, data_file):
+            if self._cache_is_usable(self._cache_path):
                 return
-            raw_data, data_stat = self._read_data_file(data_file)
+            raw_data = self._read_data_file(data_file)
+            version = _DataFileVersion.of(data_file)
+            cache_dir = os.path.dirname(self._cache_path)
+            if self._get_cache_path(version, cache_dir) != self._cache_path:
+                # What was read is not the version the cache is named for.
+                raise RuntimeError("The data file changed while it was read")
             on_data_read()
-            self._build_cache(data_file, raw_data, data_stat)
-            self._remove_stale_caches(self._cache_path)
+            self._build_cache(data_file, raw_data)
 
-    def _start_build_process(self, data_file: str) -> None:
-        """Start a process that builds the cache, wait for it to report that
-        the data file is valid, and open the cache in a thread once it is
-        built."""
-        context = multiprocessing.get_context("spawn")
-        reports, report_sender = context.Pipe(duplex=False)
+    def _start_opening(
+        self, version: _DataFileVersion, build: _BuildProcess | None = None
+    ) -> None:
+        """Start a thread that opens the cache of a data file version."""
         # Not a daemon: a server stopping mid-build waits for the cache.
-        process = context.Process(
-            target=_build_in_process,
-            args=(data_file, self._cache_path, report_sender),
-            name="TailwindPlus cache build",
+        thread = threading.Thread(
+            target=self._open_version,
+            args=(version, build),
+            name="TailwindPlus cache opening",
         )
-        process.start()
-        report_sender.close()
+        thread.start()
+        self._opening_thread = thread
 
-        error = _receive_build_report(reports, process)
-        if error is not None:
-            process.join()
-            raise error
-        threading.Thread(
-            target=self._open_when_built,
-            args=(reports, process),
-            name="TailwindPlus cache build",
-        ).start()
+    def _open_version(
+        self, version: _DataFileVersion, build: _BuildProcess | None
+    ) -> None:
+        """Open the cache of a data file version, waiting for its build if one
+        was started and building it if it is missing, and make it the one
+        calls read.
 
-    def _open_when_built(self, reports: Connection, process: BaseProcess) -> None:
-        """Open the cache once the build process reports it built, logging a
-        failure and then releasing the methods waiting for the cache to raise
-        it."""
-        try:
-            error = _receive_build_report(reports, process)
-            if error is not None:
-                raise error
-            self._open_cache()
-        except BaseException as error:
-            logger.error("The TailwindPlus cache could not be built: %s", error)
-            self._open_error = error
+        A failure is logged and kept for calls to report, unless it may be gone
+        when tried again.
+        """
+        builds = [] if build is None else [build]
+        for attempts_left in reversed(range(_OPEN_ATTEMPTS)):
+            cache_path = self._get_cache_path(version, self._cache_dir)
+            try:
+                if build is None and not self._cache_is_usable(cache_path):
+                    if self._build_in_background:
+                        build = _BuildProcess(version.path, cache_path)
+                        builds.append(build)
+                    else:
+                        self._builder(cache_path)._build(version.path)
+                if build is not None:
+                    build.wait_until_built()
+                self._use(_OpenCache(cache_path))
+                self._remove_old_caches(cache_path, wait_for_readers=True)
+                break
+            except Exception as error:
+                build = None
+                if attempts_left and self._may_open_now(version, error):
+                    try:
+                        version = _DataFileVersion.of(self._data_file)
+                    except OSError:
+                        pass
+                    with self._lock:
+                        self._data_file_version = version
+                    continue
+                logger.error(
+                    "The TailwindPlus cache could not be built%s: %s",
+                    "" if self._cache is None else "; still serving the previous data",
+                    error,
+                )
+                with self._lock:
+                    self._error = error
+                    self._opened.set()
+                break
+        for build in builds:
+            build.join()
+
+    def _use(self, cache: _OpenCache) -> None:
+        """Make a cache the one calls read, then run the callbacks waiting for
+        the first to open. The previous one closes once no call reads it."""
+        with self._lock:
             self._opened.set()
-        # The process takes a while to exit, freeing its memory and stopping its
-        # workers; the cache is usable meanwhile.
-        process.join()
-
-    def _open_cache(self) -> None:
-        """Open the cache's read-only connections, load its metadata and
-        component names, then run the callbacks waiting for it to open."""
-        for _ in range(_READ_CONNECTIONS):
-            db = self._connect_readonly(self._cache_path)
-            self._read_connections.append(db)
-            self._idle_read_connections.put(db)
-        self._load_metadata_from_db()
-        self._component_names = self._load_component_names()
-        with self._open_lock:
-            self._opened.set()
+            if self._closed:
+                cache.close()
+                return
+            self._cache = cache
+            self._error = None
             callbacks, self._open_callbacks = self._open_callbacks, []
         for callback in callbacks:
             # The cache is open; a failing callback must not fail its opening.
@@ -338,49 +579,79 @@ class TailwindPlus:
                 logger.exception("A function called when the cache opened failed")
 
     def call_when_open(self, callback: Callable[[], None]) -> None:
-        """Call a function once the cache is open: now, if it is, or in the
-        thread that opens it. If the cache cannot be opened, it is not
-        called."""
-        with self._open_lock:
-            if not self._opened.is_set():
+        """Call a function once a cache is open: now, if one is, or in the
+        thread that opens it. If none can be opened, it is not called."""
+        with self._lock:
+            if self._cache is None:
                 self._open_callbacks.append(callback)
                 return
-        if self._open_error is None:
-            callback()
+        callback()
 
-    def _wait_until_open(self) -> None:
-        """Wait for a cache being built in the background, raising if its build
-        failed."""
-        self._opened.wait()
-        if self._open_error is not None:
-            raise RuntimeError(
-                f"The TailwindPlus cache could not be built: {self._open_error}"
-            ) from self._open_error
+    def _current_cache(self) -> _OpenCache:
+        """Return the cache to read, waiting for the first to be built and
+        raising if its build failed.
 
-    @contextmanager
-    def _reading(self) -> Iterator[sqlite3.Connection]:
-        """Lend the caller one of the cache's read-only connections.
-
-        FastMCP runs tool calls in worker threads. The sqlite3 module reuses a
-        connection's prepared statements, so calls sharing a connection at once
-        can step the same statement and return each other's rows; each call
-        borrows a connection of its own, waiting if all are lent. The
-        connections are opened once, so their number stays fixed however many
-        threads call, and they keep reading the cache file they opened even if
-        another server replaces or removes it. Windows replaces or removes no
-        file that is open, so there the other server's rebuild fails instead.
+        A call must make all its reads from the one cache returned: the next
+        may be of another version of the data file, whose rows have other ids.
         """
-        db = self._idle_read_connections.get()
+        self._opened.wait()
+        self._open_changed_data_file()
+        with self._lock:
+            cache, error = self._cache, self._error
+        if cache is not None:
+            return cache
+        if error is None:
+            raise RuntimeError("The TailwindPlus cache is closed")
+        raise RuntimeError(
+            f"The TailwindPlus cache could not be built: {error}"
+        ) from error
+
+    def _open_changed_data_file(self) -> None:
+        """Start opening the cache of the data file's current version, if the
+        file has changed and no other version is still being opened.
+
+        This reads the data file's status on every call, which takes
+        microseconds on a local disk, but as long as the filesystem does on a
+        network one.
+        """
         try:
-            yield db
-        finally:
-            self._idle_read_connections.put(db)
+            version = _DataFileVersion.of(self._data_file)
+        except OSError:
+            # Gone, or being replaced: there is nothing to move to.
+            return
+        with self._lock:
+            if (
+                version == self._data_file_version
+                or self._closed
+                or (self._opening_thread and self._opening_thread.is_alive())
+            ):
+                return
+            try:
+                self._start_opening(version)
+            except RuntimeError as error:
+                # No thread can be started now; the next call tries again.
+                logger.warning("The changed data file is not opened yet: %s", error)
+                return
+            self._data_file_version = version
+
+    @property
+    def version(self) -> str:
+        """The version of the TailwindPlus data."""
+        return self._current_cache().version
 
     def close(self) -> None:
-        """Close the cache's read-only connections."""
-        # An instance whose construction failed early has no connections.
-        for db in getattr(self, "_read_connections", []):
-            db.close()
+        """Close the cache, waiting for one being opened."""
+        # An instance that only builds, or whose construction failed early, has
+        # nothing to close.
+        if not hasattr(self, "_lock"):
+            return
+        with self._lock:
+            self._closed = True
+            cache, thread = self._cache, self._opening_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
+        if cache is not None:
+            cache.close()
 
     def __enter__(self) -> "TailwindPlus":
         return self
@@ -396,7 +667,7 @@ class TailwindPlus:
         """Open the cache database read-only so any write raises instead of proceeding.
 
         The connections are lent to one call at a time, from any thread (see
-        _reading); opening read-only makes the read-only assumption explicit
+        _OpenCache.reading); opening read-only makes the read-only assumption explicit
         and enforced.
         """
         uri = Path(cache_path).absolute().as_uri()
@@ -411,83 +682,94 @@ class TailwindPlus:
         return db
 
     @staticmethod
-    def _get_cache_path(file_path: str, cache_dir: str | None = None) -> str:
-        """Compute the SQLite cache path for a given data file.
+    def _get_cache_path(version: _DataFileVersion, cache_dir: str) -> str:
+        """Compute the path of the cache of a data file version.
 
-        The path is resolved and, on Windows, lowercased before it is hashed,
-        so that each spelling of the data file's path names the same cache:
-        through a symbolic link and, on Windows, with a short name or in other
-        letter case. On macOS, whose filesystems usually ignore letter case
-        too, spellings differing only in letter case name separate caches.
+        Each version, and each cache format, has a cache file of its own, so a
+        cache that another server may have open is never replaced, which
+        Windows does not allow.
         """
-        canonical_path = os.path.normcase(os.path.realpath(file_path))
-        path_hash = hashlib.sha256(canonical_path.encode()).hexdigest()[:16]
-        if cache_dir is None:
-            cache_dir = user_cache_dir("mcp-tailwindplus")
-        return os.path.join(cache_dir, f"{_CACHE_FILE_PREFIX}{path_hash}.db")
+        # Lowercased on Windows, where paths in other letter case usually name
+        # the same file. On macOS, whose filesystems usually ignore letter case
+        # too, spellings differing only in letter case name separate caches.
+        path = os.path.normcase(version.path)
+        name = "\0".join((CACHE_FORMAT, path, str(version.size), str(version.mtime_ns)))
+        name_hash = hashlib.sha256(name.encode()).hexdigest()[:16]
+        return os.path.join(cache_dir, f"{_CACHE_FILE_PREFIX}{name_hash}.db")
 
     @classmethod
-    def _remove_stale_caches(cls, cache_path: str) -> None:
-        """Remove the other caches beside a cache that are stale: built by an
-        older version, for a data file that has changed or is gone, or named
-        for another spelling of its data file's path, as an older version
-        named caches.
+    def _remove_old_caches(
+        cls, cache_path: str, wait_for_readers: bool = False
+    ) -> None:
+        """Remove the files of the other caches beside a cache, except caches
+        of the current version of their data file and caches being built.
 
-        Each data file has its own cache, so a newly downloaded data file
-        would otherwise leave the previous file's cache behind. Caches of
-        unchanged data files are kept, since other servers may use them, and
-        so are caches another server is building. A removed cache's partial
-        build files go with it, and so does its lock file when no server can
-        build that cache again: its data file is gone, or the cache is not
-        named for it.
+        The caches removed are of data files that have changed or are gone, or
+        were built by another version of this server. Files that builds left
+        behind when they failed or were killed are removed too.
+
+        Windows removes no file that is open, so there a cache another server
+        reads is kept, and that server removes it once it has moved on. With
+        wait_for_readers, a removal that fails is retried for a moment, so calls
+        still reading the cache this server has moved on from can finish.
         """
-        pattern = os.path.join(
-            glob.escape(os.path.dirname(cache_path)), f"{_CACHE_FILE_PREFIX}*.db"
-        )
-        # The pattern's directory is the cache's own, so the cache's path is
-        # listed exactly as given.
-        for other_cache_path in glob.glob(pattern):
-            if other_cache_path == cache_path:
-                continue
+        try:
+            cls._remove_old_cache_files(cache_path, wait_for_readers)
+        except OSError as error:
+            # The cache is open; failing to tidy up must not fail its opening.
+            logger.warning("Old caches could not be removed: %s", error)
+
+    @classmethod
+    def _remove_old_cache_files(cls, cache_path: str, wait_for_readers: bool) -> None:
+        cache_dir = os.path.dirname(cache_path)
+        other_cache_paths = {
+            os.path.join(cache_dir, f"{file_name.partition('.db')[0]}.db")
+            for file_name in os.listdir(cache_dir)
+            if file_name.startswith(_CACHE_FILE_PREFIX) and ".db" in file_name
+        } - {cache_path}
+        for other_cache_path in sorted(other_cache_paths):
             with _build_lock(other_cache_path, wait=False) as locked:
-                if not locked:
-                    continue
                 # Checked with the lock held, so a cache another server has
-                # just rebuilt is not removed.
-                data_file = cls._cache_data_file(other_cache_path)
-                named_for_data_file = (
-                    data_file is not None
-                    and cls._get_cache_path(data_file, os.path.dirname(cache_path))
-                    == other_cache_path
-                )
-                if named_for_data_file and not cls._cache_is_stale(
-                    other_cache_path, data_file
-                ):
+                # just built is not removed.
+                if not locked or cls._cache_is_current(other_cache_path):
                     continue
-                for path in [
-                    other_cache_path,
-                    *glob.glob(f"{glob.escape(other_cache_path)}.*.building"),
-                ]:
+                was_built = os.path.exists(other_cache_path)
+                if was_built and wait_for_readers:
                     try:
-                        os.remove(path)
+                        _retry_while_in_use(
+                            lambda path=other_cache_path: os.remove(path)
+                        )
                     except OSError:
                         pass
-            # Windows removes no open file, so the lock file is removed once it
-            # is closed; no server builds such a cache, so none takes the lock
-            # meanwhile.
-            if not named_for_data_file or not os.path.exists(data_file):
-                try:
-                    os.remove(f"{other_cache_path}.lock")
-                except OSError:
-                    pass
+                _remove_files(
+                    other_cache_path,
+                    *glob.glob(f"{glob.escape(other_cache_path)}.*.building"),
+                )
+                if fcntl is not None:
+                    _remove_files(f"{other_cache_path}.lock")
+            if fcntl is None:
+                # Only once it is closed. A server that has opened it to take
+                # the lock keeps it from being removed.
+                _remove_files(f"{other_cache_path}.lock")
             if os.path.exists(other_cache_path):
-                # On Windows, a cache another running server has open.
                 logger.info(
-                    "Stale cache %s could not be removed; a later build removes it",
+                    "Old cache %s could not be removed; it is removed later",
                     other_cache_path,
                 )
-            else:
-                logger.info("Removed stale cache %s", other_cache_path)
+            elif was_built:
+                logger.info("Removed old cache %s", other_cache_path)
+
+    @classmethod
+    def _cache_is_current(cls, cache_path: str) -> bool:
+        """Check if a cache is of the current version of its data file."""
+        data_file = cls._cache_data_file(cache_path)
+        if data_file is None:
+            return False
+        try:
+            version = _DataFileVersion.of(data_file)
+        except OSError:
+            return False
+        return cls._get_cache_path(version, os.path.dirname(cache_path)) == cache_path
 
     @staticmethod
     def _cache_data_file(cache_path: str) -> str | None:
@@ -507,53 +789,17 @@ class TailwindPlus:
         finally:
             db.close()
 
-    @staticmethod
-    def _cache_is_stale(cache_path: str, data_file: str) -> bool:
-        """Check if the cache needs to be rebuilt."""
-        if not os.path.exists(cache_path):
-            return True
-
-        db = None
-        try:
-            db = TailwindPlus._connect_readonly(cache_path)
-            row = db.execute(
-                "SELECT value FROM metadata WHERE key = 'cache_format'"
-            ).fetchone()
-            if row is None or row["value"] != CACHE_FORMAT:
-                return True
-
-            row = db.execute(
-                "SELECT value FROM metadata WHERE key = 'source_mtime'"
-            ).fetchone()
-            if row is None:
-                return True
-            stored_mtime = float(row["value"])
-
-            row = db.execute(
-                "SELECT value FROM metadata WHERE key = 'source_size'"
-            ).fetchone()
-            if row is None:
-                return True
-            stored_size = int(row["value"])
-
-            stat = os.stat(data_file)
-            return stat.st_mtime != stored_mtime or stat.st_size != stored_size
-        except (sqlite3.DatabaseError, OSError):
-            return True
-        finally:
-            if db is not None:
-                db.close()
+    @classmethod
+    def _cache_is_usable(cls, cache_path: str) -> bool:
+        """Check if a cache is built and can be read."""
+        return os.path.exists(cache_path) and (
+            cls._cache_data_file(cache_path) is not None
+        )
 
     @staticmethod
-    def _read_data_file(data_file: str) -> tuple[dict, os.stat_result]:
+    def _read_data_file(data_file: str) -> dict:
         """Parse the data file, checking that its downloader version is
-        supported, and return it with the file's status as read.
-
-        The status is taken before reading, so a file replaced while it is read
-        or while the cache builds is never mistaken for the one read: its cache
-        records the earlier status and is rebuilt.
-        """
-        data_stat = os.stat(data_file)
+        supported."""
         raw_data = json.loads(Path(data_file).read_bytes())
         downloader_version = raw_data["downloader_version"]
         if Version(downloader_version) < Version("3.0.0-rc1"):
@@ -561,15 +807,13 @@ class TailwindPlus:
                 f"TailwindPlus data requires downloader version >= 3.0.0-rc1 for mode support. "
                 f"Found version {downloader_version}. Please regenerate the data file with a newer downloader version."
             )
-        return raw_data, data_stat
+        return raw_data
 
-    def _build_cache(
-        self, data_file: str, raw_data: dict, data_stat: os.stat_result
-    ) -> None:
+    def _build_cache(self, data_file: str, raw_data: dict) -> None:
         """Build the SQLite cache from the parsed data file."""
         cache_path = self._cache_path
-        # Build into a new file that replaces the cache only once complete, so
-        # an interrupted build never leaves a partial cache in its place. That
+        # Build into a new file renamed to the cache only once complete, so an
+        # interrupted build never leaves a partial cache in its place. That
         # also makes the journal and syncing to disk unnecessary while building.
         # A killed build leaves its file behind; the build lock is held, so no
         # other build is writing such files and they can be removed.
@@ -597,7 +841,7 @@ class TailwindPlus:
             self._populate_db(
                 raw_data["tailwindplus"], raw_data.get("descriptions", {})
             )
-            self._store_metadata(data_file, raw_data, data_stat)
+            self._store_metadata(data_file, raw_data)
             self._build_db.commit()
             self._build_db.close()
             # Without the journal or syncing, the file's pages may reach the
@@ -606,15 +850,7 @@ class TailwindPlus:
             # only through a handle open for writing.
             with _retry_while_in_use(lambda: open(build_path, "r+b")) as build_file:
                 _sync_to_disk(build_file)
-            try:
-                _retry_while_in_use(lambda: os.replace(build_path, cache_path))
-            except PermissionError as error:
-                # On Windows, a cache another running server has open.
-                raise RuntimeError(
-                    f"The cache {cache_path} could not be replaced; another "
-                    "running server may have it open. Stop the other servers, "
-                    "then start this one again."
-                ) from error
+            _retry_while_in_use(lambda: os.replace(build_path, cache_path))
         except BaseException:
             self._build_db.close()
             # A build file still in use is removed by the next build, so its
@@ -867,18 +1103,13 @@ class TailwindPlus:
             snippet_rows,
         )
 
-    def _store_metadata(
-        self, data_file: str, raw_data: dict, data_stat: os.stat_result
-    ) -> None:
-        """Store metadata in the DB including the data file's status as read,
-        for staleness checks."""
+    def _store_metadata(self, data_file: str, raw_data: dict) -> None:
+        """Store metadata in the DB."""
         metadata = {
             "cache_format": CACHE_FORMAT,
-            # Resolved, as for the cache's name, so the stale-cache sweep finds
-            # the cache named for its data file after a link to it changes.
+            # Resolved, so the cache is recognized as this file's after a link
+            # to the file changes.
             "source_file": os.path.realpath(data_file),
-            "source_mtime": str(data_stat.st_mtime),
-            "source_size": str(data_stat.st_size),
             "version": raw_data["version"],
             "downloaded_at": raw_data["downloaded_at"],
             "component_count": str(raw_data["component_count"]),
@@ -890,56 +1121,6 @@ class TailwindPlus:
                 "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
                 (key, value),
             )
-
-    def _load_metadata_from_db(self) -> None:
-        """Load metadata from the DB into instance attributes."""
-        with self._reading() as db:
-            rows = db.execute("SELECT key, value FROM metadata").fetchall()
-        meta = {row["key"]: row["value"] for row in rows}
-        self.version = meta["version"]
-        self.downloaded_at = meta["downloaded_at"]
-        self.component_count = int(meta["component_count"])
-        self.download_duration = meta["download_duration"]
-        self.downloader_version = meta["downloader_version"]
-
-    def _load_component_names(self) -> set[str]:
-        """Load distinct component names from the DB."""
-        with self._reading() as db:
-            rows = db.execute("SELECT DISTINCT full_name FROM snippets").fetchall()
-        return {row["full_name"] for row in rows}
-
-    def _get_snippet(
-        self,
-        full_name: str,
-        framework: Framework,
-        tailwind_version: TailwindVersion,
-        mode: Mode,
-    ) -> dict | None:
-        """Retrieve a single snippet from the DB."""
-        with self._reading() as db:
-            row = db.execute(
-                """
-                SELECT snippets.*, previews.html AS preview
-                FROM snippets JOIN previews ON previews.id = snippets.preview_id
-                WHERE full_name=? AND framework=? AND tailwind_version=? AND mode=?
-                """,
-                (full_name, framework.value, tailwind_version.value, mode.value),
-            ).fetchone()
-        return dict(row) if row else None
-
-    def _suggestions_for_component_name(
-        self, name: str, *, max_suggestions: int | None = None
-    ) -> list[str]:
-        """Generate component name suggestions based on partial matches."""
-        name_parts = name.lower().split(".")
-
-        suggestions = [
-            comp_name
-            for comp_name in self._component_names
-            if any(part in comp_name.lower() for part in name_parts)
-        ]
-
-        return suggestions if max_suggestions is None else suggestions[:max_suggestions]
 
     @staticmethod
     def modes_for_product(product: str) -> list[Mode]:
@@ -968,6 +1149,7 @@ class TailwindPlus:
 
     def _get_validated_snippet(
         self,
+        cache: _OpenCache,
         full_name: str,
         framework: Framework,
         tailwind_version: TailwindVersion,
@@ -980,10 +1162,10 @@ class TailwindPlus:
         """
         self._validate_mode_for_component(full_name, mode)
 
-        snippet = self._get_snippet(full_name, framework, tailwind_version, mode)
+        snippet = cache.snippet(full_name, framework, tailwind_version, mode)
 
         if snippet is None:
-            suggestions = self._suggestions_for_component_name(
+            suggestions = cache.suggestions_for_component_name(
                 full_name, max_suggestions=5
             )
             raise ComponentNotFoundError(full_name, suggestions)
@@ -992,14 +1174,22 @@ class TailwindPlus:
 
     def list_tailwindplus_information(self) -> dict[str, str | int]:
         """Get TailwindPlus metadata information including version, download date, component count, etc."""
-        self._wait_until_open()
-        return {
-            "version": self.version,
-            "downloaded_at": self.downloaded_at,
-            "component_count": self.component_count,
-            "download_duration": self.download_duration,
-            "downloader_version": self.downloader_version,
+        cache = self._current_cache()
+        information = {
+            "version": cache.version,
+            "downloaded_at": cache.downloaded_at,
+            "component_count": cache.component_count,
+            "download_duration": cache.download_duration,
+            "downloader_version": cache.downloader_version,
         }
+        with self._lock:
+            error = self._error
+        if error is not None:
+            information["update_error"] = (
+                "The data file has changed but could not be used, so this is the "
+                f"previous data: {error}"
+            )
+        return information
 
     def list_component_names(
         self,
@@ -1015,11 +1205,11 @@ class TailwindPlus:
         'Application UI.Forms.Input Groups.…' but would not list a sibling
         named 'Application UI.Formsets'.
         """
-        self._wait_until_open()
+        cache = self._current_cache()
         branch = prefix.strip().rstrip(".").lower()
         return sorted(
             name
-            for name in self._component_names
+            for name in cache.component_names
             if not branch
             or name.lower() == branch
             or name.lower().startswith(f"{branch}.")
@@ -1047,7 +1237,7 @@ class TailwindPlus:
         subcategory description matched, it comes with the subcategory's first
         result.
         """
-        self._wait_until_open()
+        cache = self._current_cache()
         if not 1 <= limit <= MAX_SEARCH_RESULTS:
             raise ValueError(
                 f"limit must be between 1 and {MAX_SEARCH_RESULTS}; got {limit}"
@@ -1061,7 +1251,7 @@ class TailwindPlus:
             return []
 
         for operator in (" AND ", " OR "):
-            with self._reading() as db:
+            with cache.reading() as db:
                 rows = db.execute(
                     f"""
                     SELECT
@@ -1129,14 +1319,14 @@ class TailwindPlus:
         and the share of their tokens combined that both have, which favors
         variants of the code's size.
         """
-        self._wait_until_open()
+        cache = self._current_cache()
         if not 1 <= limit <= MAX_SEARCH_RESULTS:
             raise ValueError(
                 f"limit must be between 1 and {MAX_SEARCH_RESULTS}; got {limit}"
             )
 
         tokens = extract_structure(code, jsx=framework is Framework.REACT)
-        known_tokens = self._known_tokens(tokens, framework)
+        known_tokens = cache.known_tokens(tokens, framework)
         if not known_tokens:
             return []
 
@@ -1146,7 +1336,7 @@ class TailwindPlus:
                 shared_weights[snippet_id] += weight
         known_weight = sum(weight for weight, _ in known_tokens)
 
-        with self._reading() as db:
+        with cache.reading() as db:
             (snippet_count,) = db.execute(
                 "SELECT COUNT(*) FROM structure_snippets WHERE framework = ?",
                 (framework.value,),
@@ -1157,7 +1347,7 @@ class TailwindPlus:
         unknown_count = len(tokens) - len(known_tokens)
         code_weight = known_weight + unknown_count * unknown_weight
 
-        rows = self._structure_snippets(shared_weights)
+        rows = cache.structure_snippets(shared_weights)
 
         best: dict[str, CodeMatch] = {}
         for row in rows:
@@ -1202,12 +1392,12 @@ class TailwindPlus:
         times the share of its own weight that is, so neither a large component
         sharing common classes nor a tiny one wins over the one copied.
         """
-        self._wait_until_open()
+        cache = self._current_cache()
         tokens = extract_structure(code, jsx=framework is Framework.REACT)
-        remaining = self._known_tokens(tokens, framework)
+        remaining = cache.known_tokens(tokens, framework)
         snippets = {
             row["id"]: row
-            for row in self._structure_snippets(
+            for row in cache.structure_snippets(
                 {
                     snippet_id
                     for _, snippet_ids in remaining
@@ -1255,50 +1445,18 @@ class TailwindPlus:
             ]
         return list(found.values())
 
-    def _known_tokens(
-        self, tokens: Iterable[str], framework: Framework
-    ) -> list[tuple[float, array]]:
-        """Return the weight and snippet ids of each token some snippet of the
-        framework has."""
-        with self._reading() as db:
-            rows = db.execute(
-                """
-                SELECT weight, snippet_ids FROM structure_tokens
-                WHERE framework = ? AND token IN (SELECT value FROM json_each(?))
-                """,
-                (framework.value, json.dumps(sorted(tokens))),
-            ).fetchall()
-        known_tokens = []
-        for row in rows:
-            snippet_ids = array(_SNIPPET_ID_TYPECODE)
-            snippet_ids.frombytes(row["snippet_ids"])
-            known_tokens.append((row["weight"], snippet_ids))
-        return known_tokens
-
-    def _structure_snippets(self, snippet_ids: Iterable[int]) -> list[sqlite3.Row]:
-        """Return the structure index's rows of the given snippets."""
-        with self._reading() as db:
-            return db.execute(
-                """
-                SELECT id, full_name, tailwind_version, mode, weight
-                FROM structure_snippets
-                WHERE id IN (SELECT value FROM json_each(?))
-                """,
-                (json.dumps(list(snippet_ids)),),
-            ).fetchall()
-
     def component_name_levels(self, parent_levels: list[str]) -> list[str]:
         """Return the distinct name levels directly below the given parent levels.
 
         With no parent levels, return the products. For example, the parent levels
         ['Application UI', 'Forms'] return subcategories such as 'Input Groups'.
         """
-        self._wait_until_open()
+        cache = self._current_cache()
         depth = len(parent_levels)
         return sorted(
             {
                 levels[depth]
-                for levels in (name.split(".") for name in self._component_names)
+                for levels in (name.split(".") for name in cache.component_names)
                 if len(levels) > depth and levels[:depth] == parent_levels
             }
         )
@@ -1331,12 +1489,12 @@ class TailwindPlus:
         If the component is not found, raises ComponentNotFoundError with up to 5
         suggested component names based on partial matches.
         """
-        self._wait_until_open()
+        cache = self._current_cache()
         snippet = self._get_validated_snippet(
-            full_name, framework, tailwind_version, mode
+            cache, full_name, framework, tailwind_version, mode
         )
 
-        return Component.from_snippet(snippet, self.version, full_name)
+        return Component.from_snippet(snippet, cache.version, full_name)
 
     def get_component_preview_by_full_name(
         self,
@@ -1366,9 +1524,9 @@ class TailwindPlus:
         If the component is not found, raises ComponentNotFoundError with up to 5
         suggested component names based on partial matches.
         """
-        self._wait_until_open()
+        cache = self._current_cache()
         snippet = self._get_validated_snippet(
-            full_name, framework, tailwind_version, mode
+            cache, full_name, framework, tailwind_version, mode
         )
 
         return snippet["preview"]
@@ -1389,6 +1547,15 @@ def _retry_while_in_use[Result](operation: Callable[[], Result]) -> Result:
             if time.monotonic() >= deadline:
                 raise
             time.sleep(_FILE_IN_USE_RETRY_INTERVAL_SECONDS)
+
+
+def _remove_files(*paths: str) -> None:
+    """Remove files, leaving those that are gone or, on Windows, open."""
+    for path in paths:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def _sync_to_disk(file: BinaryIO) -> None:
@@ -1418,18 +1585,31 @@ def _build_lock(cache_path: str, wait: bool = True) -> Iterator[bool]:
     which means that server is building the cache.
     """
     os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-    with open(f"{cache_path}.lock", "a") as lock_file:
-        if fcntl is not None:
-            try:
-                fcntl.flock(
-                    lock_file, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB
-                )
-            except BlockingIOError:
-                yield False
-                return
-            yield True
-            return
+    lock_path = f"{cache_path}.lock"
+    if fcntl is not None:
+        for attempts_left in reversed(range(_LOCK_ATTEMPTS)):
+            with open(lock_path, "a") as lock_file:
+                try:
+                    fcntl.flock(
+                        lock_file,
+                        fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB,
+                    )
+                except BlockingIOError:
+                    yield False
+                    return
+                # A server removing the cache may have removed the file since it
+                # was opened; its lock then excludes no one.
+                try:
+                    removed = not os.path.samestat(
+                        os.fstat(lock_file.fileno()), os.stat(lock_path)
+                    )
+                except FileNotFoundError:
+                    removed = True
+                if not removed or not attempts_left:
+                    yield True
+                    return
 
+    with open(lock_path, "a") as lock_file:
         # On Windows, the lock is on the file's first byte. A waiting lock in
         # msvcrt gives up after about ten seconds, so it is retried here.
         lock_file.seek(0)
