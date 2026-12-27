@@ -96,16 +96,16 @@ Each component comes in three frameworks (`html`, `react`, `vue`) and two Tailwi
 (`3`, `4`). Application UI and Marketing components have the modes `light`, `dark` and `system`.
 Ecommerce components have only the mode `none`.
 
-To make later updates easier, ask for a comment with the component's name and data version around
-the code that is added:
+The server tells the model to put a pair of comments around the code it adds, with the component's
+name and data version:
 
 ```javascript
-// Start: Application UI > Forms > Input Groups > Input with leading icon | v.2025-07-15-002529
-// End: Application UI > Forms > Input Groups > Input with leading icon | v.2025-07-15-002529
+// Start: Application UI.Forms.Input Groups.Input with leading icon | v.2025-07-15-002529
+// End: Application UI.Forms.Input Groups.Input with leading icon | v.2025-07-15-002529
 ```
 
-The server can identify components without these comments, but only a comment records the version
-they came from.
+Keep them, because they make later updates easier. The server can identify most components without
+them, but only the comments record the version and where the component's code starts and ends.
 
 ## Configuration
 

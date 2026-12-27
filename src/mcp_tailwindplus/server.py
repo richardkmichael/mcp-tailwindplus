@@ -70,6 +70,16 @@ Searching:
 - search_components_by_code ranks the components one piece of code may have been copied from,
   also when only part was copied. Use it when a component found is uncertain.
 
+Marking copied code:
+
+- When you add a component's code to a project, put a pair of comments around it, with the
+  component's full name and the version returned with its code. They record where the code starts
+  and ends, and which version it is, which later updates need:
+    Start: Application UI.Forms.Input Groups.Input with leading icon | v.2025-07-15-002529
+    End: Application UI.Forms.Input Groups.Input with leading icon | v.2025-07-15-002529
+- Use the comment syntax of the place each one goes, such as {/* */} inside JSX or <!-- --> in HTML
+  and Vue templates. Give a component nested in another its own pair, inside the outer one.
+
 IMPORTANT - Mode Requirements:
 
 - Always specify framework (html/react/vue), tailwind_version (3/4), and mode when retrieving components
