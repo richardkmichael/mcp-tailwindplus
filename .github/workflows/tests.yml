@@ -15,6 +15,12 @@ on:
     paths-ignore: *untested
   workflow_dispatch:
 
+# A new push to a pull request cancels the run of its previous one. Runs of
+# other events each have a group of their own, so none is cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
