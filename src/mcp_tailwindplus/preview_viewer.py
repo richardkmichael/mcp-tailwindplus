@@ -16,7 +16,7 @@ _PREVIEW_VIEWER_HTML = """\
 <body>
 <div id="preview-container"></div>
 <script type="module">
-  import {{ App }} from "https://unpkg.com/@modelcontextprotocol/ext-apps@1.2.2/app-with-deps";
+  import {{ App }} from "https://unpkg.com/@modelcontextprotocol/ext-apps@2.2.0/app-with-deps";
 
   const app = new App({{ name: "TailwindPlus Preview", version: "{mcp_server_version}" }});
 
