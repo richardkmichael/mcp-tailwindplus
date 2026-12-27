@@ -9,6 +9,7 @@ on:
       - .claude/**
       - .github/ISSUE_TEMPLATE/**
       - CLAUDE.md
+      - DEVELOPMENT.md
       - LICENSE
       - README.md
   pull_request:
