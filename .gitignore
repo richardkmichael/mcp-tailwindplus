@@ -25,3 +25,6 @@ venv/
 # OS
 .DS_Store
 Thumbs.db
+
+# Local MCP configuration, which holds the path to a data file
+/.mcp.json

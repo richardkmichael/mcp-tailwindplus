@@ -245,20 +245,39 @@ uv run ruff check . --fix
 
 ## Running in this project
 
-This project is configured to use itself, see: `.mcp.json`.
+To use the server in Claude Code while developing it, create `.mcp.json` in the project root. Git
+ignores it, because it holds the path to your own data file:
 
-e.g.,
-
+```json
+{
+  "mcpServers": {
+    "tailwindplus": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "mcp-tailwindplus"],
+      "env": {
+        "MCP_TAILWINDPLUS_DATA": "${MCP_TAILWINDPLUS_DATA:-/path/to/data.json}"
+      }
+    },
+    "fastmcp_documentation": {
+      "type": "http",
+      "url": "https://gofastmcp.com/mcp"
+    },
+    "mcp_specification": {
+      "type": "http",
+      "url": "https://modelcontextprotocol.io/mcp"
+    }
+  }
+}
 ```
-export MCP_TAILWINDPLUS_DATA=/path/to/data.json
-claude mcp list
+
+Claude Code uses `MCP_TAILWINDPLUS_DATA` from the shell if it is set, and otherwise the path after
+`:-`. To use another data file for one session, such as a "short" one from the downloader
+(`--debug-short-test`), set the variable when starting Claude Code:
+
+```bash
+MCP_TAILWINDPLUS_DATA=/path/to/short-data.json claude
 ```
-
-The data file is not specified in the MCP settings (neither via CLI argument nor env) to provide
-flexibility in the local development environment.
-
-Set the env to whatever is needed for development or testing.  A "short" (`--debug-short-test`) from
-the downloader is helpful.
 
 ## Running a development version in another project
 
