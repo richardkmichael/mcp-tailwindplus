@@ -22,10 +22,10 @@ classifiers = [
 ]
 requires-python = ">=3.13,<3.15"
 dependencies = [
-    "fastmcp==4.1.6",
+    "fastmcp==4.2.11",
     "orjson==3.13.0",
-    "packaging==26.3",
-    "platformdirs==4.14.3",
+    "packaging==26.4",
+    "platformdirs==4.16.0",
 ]
 
 [project.urls]
