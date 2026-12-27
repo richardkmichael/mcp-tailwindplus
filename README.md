@@ -63,14 +63,17 @@ over HTTP, and open a tunnel to it with [ngrok](https://ngrok.com/):
 
 ```bash
 # Terminal 1: serve over HTTP, and accept the requests that the tunnel forwards
-uvx git+https://github.com/richardkmichael/mcp-tailwindplus@latest --tailwindplus-data /path/to/tailwindplus-components.json --transport http --allowed-host "*.ngrok-free.app"
+uvx git+https://github.com/richardkmichael/mcp-tailwindplus@latest --tailwindplus-data /path/to/tailwindplus-components.json --transport http --allowed-host "*.ngrok-free.app" --allowed-host "*.ngrok-free.dev"
 
 # Terminal 2: open the tunnel
 ngrok http 8000
 ```
 
-Then, in Claude Desktop, add `https://<id>.ngrok-free.app/mcp` under Settings > Connectors > Add
-custom connector. If ngrok shows a URL under another domain, give that domain to `--allowed-host`.
+Then, in Claude Desktop, open Settings > Connectors > Add custom connector, and add the URL that
+ngrok shows, followed by `/mcp`. For example, `https://<id>.ngrok-free.dev/mcp`.
+
+If Claude Desktop reports HTTP 421, the server does not allow the tunnel's domain. Start it again
+with that domain in `--allowed-host`.
 
 Warning: the tunnel makes the server, and so your licensed TailwindPlus components, reachable by
 anyone who has the URL, without authentication. Stop the tunnel when you are done.
