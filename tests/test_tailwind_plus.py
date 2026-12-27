@@ -25,6 +25,7 @@ from mcp_tailwindplus.tailwind_plus import (
     CodeMatch,
     Component,
     ComponentNotFoundError,
+    DataFileMissingError,
     Framework,
     Language,
     Mode,
@@ -1488,6 +1489,27 @@ class TestDataFileChange:
     @pytest.mark.skipif(
         sys.platform == "win32", reason="Symbolic links need privileges on Windows"
     )
+    def test_data_file_created_later(self, sample_data, tmp_path, build_in_background):
+        """Calls raise the given message until there is a valid data file, and
+        the first call after that waits for its cache."""
+        data_file = tmp_path / "later.json"
+        with TailwindPlus(
+            str(data_file),
+            cache_dir=str(tmp_path / "cache"),
+            build_in_background=build_in_background,
+            missing_data_file_message="Download it",
+        ) as tp:
+            for _ in range(2):
+                with pytest.raises(DataFileMissingError, match="^Download it$"):
+                    tp.list_component_names()
+
+            data_file.write_text("not JSON")
+            with pytest.raises(RuntimeError, match="could not be built"):
+                tp.list_component_names()
+
+            data_file.write_text(json.dumps(sample_data))
+            assert tp.list_component_names()
+
     def test_link_to_another_data_file(
         self, sample_data, data_file, tmp_path, build_in_background
     ):
@@ -1684,6 +1706,10 @@ class TestBackgroundBuild:
 
 class TestErrorHandling:
     """Test error handling and suggestions functionality."""
+
+    def test_missing_data_file_raises_without_a_message(self, tmp_path):
+        with pytest.raises(FileNotFoundError):
+            TailwindPlus(str(tmp_path / "missing.json"), cache_dir=str(tmp_path))
 
     def test_component_not_found_error_raised(self, tailwind_plus_instance):
         """Test that ComponentNotFoundError is raised for non-existent components."""

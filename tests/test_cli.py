@@ -8,9 +8,12 @@ import sys
 import time
 
 import pytest
+from fastmcp import Client
+from fastmcp.client.transports import StdioTransport
+from fastmcp.exceptions import ToolError
 
 import mcp_tailwindplus
-from mcp_tailwindplus import FRAMEWORK_CHOICES, _project_setting
+from mcp_tailwindplus import FRAMEWORK_CHOICES, _default_data_file, _project_setting
 from mcp_tailwindplus.tailwind_plus import Framework
 
 
@@ -22,6 +25,8 @@ def isolated_cache_dir(tmp_path, monkeypatch):
     folder."""
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.delenv("MCP_TAILWINDPLUS_DATA", raising=False)
     monkeypatch.setenv("WIN_PD_OVERRIDE_LOCAL_APPDATA", str(tmp_path / "appdata"))
 
 
@@ -102,6 +107,46 @@ def test_invalid_project_setting_environment_is_rejected(
     assert result.returncode == 2
     assert f"{env_name} must be one of" in result.stderr
     assert "Error starting server" not in result.stderr
+
+
+@pytest.mark.parametrize("args", [[], ["--tailwindplus-data="]])
+async def test_components_downloaded_while_serving_are_used(args, data_file, tmp_path):
+    """Without a data file, the server starts, tells how to download one to the
+    default path, and uses it once it is there."""
+    transport = StdioTransport(
+        command=sys.executable,
+        args=["-c", "from mcp_tailwindplus import main; main()", *args],
+        env=dict(os.environ),
+    )
+    async with Client(transport) as client:
+        with pytest.raises(ToolError) as error:
+            await client.call_tool("list_component_names", {})
+        assert "npx github:richardkmichael/tailwindplus-downloader" in str(error.value)
+
+        default = (
+            tmp_path / "appdata" / "tailwindplus-downloader" / "components.json"
+            if sys.platform == "win32"
+            else tmp_path / "home/.local/share/tailwindplus-downloader/components.json"
+        )
+        assert str(default) in str(error.value)
+        default.parent.mkdir(parents=True)
+        os.replace(data_file, default)
+
+        result = await client.call_tool("list_component_names", {})
+        assert result.data == ["Application UI.Elements.Badges.Simple"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no XDG folders")
+def test_default_data_file_is_in_the_xdg_data_folder(monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", "/data")
+    assert _default_data_file() == "/data/tailwindplus-downloader/components.json"
+
+
+def test_missing_data_file_that_was_named_is_an_error(tmp_path):
+    result = _run_cli("--tailwindplus-data", str(tmp_path / "missing.json"))
+
+    assert result.returncode == 2
+    assert "data file not found" in result.stderr
 
 
 def test_cache_dir_is_isolated(tmp_path):

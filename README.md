@@ -7,13 +7,19 @@ in the conversation, and have its HTML, React or Vue code added to your project.
 ## Quick start
 
 1. Install [`uv`](https://docs.astral.sh/uv/getting-started/installation/), which provides `uvx`.
-2. With your TailwindPlus account, create a data file with the
-   [TailwindPlus Downloader](https://github.com/richardkmichael/tailwindplus-downloader). The
-   components are licensed content, so they are not part of this project.
+2. Download the components with the
+   [TailwindPlus Downloader](https://github.com/richardkmichael/tailwindplus-downloader), which
+   needs Node.js. They are licensed content, so they are not part of this project, and it asks for
+   your TailwindPlus login:
+
+   ```bash
+   npx github:richardkmichael/tailwindplus-downloader#latest
+   ```
+
 3. Add the server to Claude Code:
 
    ```bash
-   claude mcp add tailwindplus -- uvx git+https://github.com/richardkmichael/mcp-tailwindplus@latest --tailwindplus-data /path/to/tailwindplus-components.json
+   claude mcp add tailwindplus -- uvx git+https://github.com/richardkmichael/mcp-tailwindplus@latest
    ```
 
 For Claude Desktop, other clients and teams, see [Installation](#installation).
@@ -125,7 +131,7 @@ Each setup needs `uv` and a data file, as described in [Quick start](#quick-star
 <summary>Set up Claude Code</summary>
 
 ```bash
-claude mcp add tailwindplus -- uvx git+https://github.com/richardkmichael/mcp-tailwindplus@latest --tailwindplus-data /path/to/tailwindplus-components.json
+claude mcp add tailwindplus -- uvx git+https://github.com/richardkmichael/mcp-tailwindplus@latest
 ```
 
 To set the project's framework, Tailwind CSS version and theme mode, add
@@ -175,11 +181,7 @@ it, and keep the rest of the file:
   "mcpServers": {
     "tailwindplus": {
       "command": "uvx",
-      "args": [
-        "git+https://github.com/richardkmichael/mcp-tailwindplus@latest",
-        "--tailwindplus-data",
-        "/path/to/tailwindplus-components.json"
-      ]
+      "args": ["git+https://github.com/richardkmichael/mcp-tailwindplus@latest"]
     }
   }
 }
@@ -195,7 +197,7 @@ HTTP, and open a tunnel to it with [ngrok](https://ngrok.com/):
 
 ```bash
 # Terminal 1: serve over HTTP, and accept the requests that the tunnel forwards
-uvx git+https://github.com/richardkmichael/mcp-tailwindplus@latest --tailwindplus-data /path/to/tailwindplus-components.json --transport http --allowed-host "*.ngrok-free.app" --allowed-host "*.ngrok-free.dev"
+uvx git+https://github.com/richardkmichael/mcp-tailwindplus@latest --transport http --allowed-host "*.ngrok-free.app" --allowed-host "*.ngrok-free.dev"
 
 # Terminal 2: open the tunnel
 ngrok http 8000
@@ -233,7 +235,7 @@ Clients that connect to a URL, such as Claude on the web, need the HTTPS address
 
 | Option                     | Description                                                      |
 | -------------------------- | ---------------------------------------------------------------- |
-| `--tailwindplus-data PATH` | Path to the data file, unless `MCP_TAILWINDPLUS_DATA` is set.    |
+| `--tailwindplus-data PATH` | Path to the [data file](#data-file).                             |
 | `--framework`              | The project's framework: `html`, `react` or `vue`.               |
 | `--tailwind-version`       | The project's Tailwind CSS version: `3` or `4`.                  |
 | `--mode`                   | The project's theme mode: `light`, `dark` or `system`.           |
@@ -254,6 +256,22 @@ an empty variable counts as not set.
 | `MCP_TAILWINDPLUS_TAILWIND_VERSION` | `--tailwind-version`  |
 | `MCP_TAILWINDPLUS_MODE`             | `--mode`              |
 
+### Data file
+
+The data file is the JSON file of components that the downloader creates. Without
+`--tailwindplus-data` or `MCP_TAILWINDPLUS_DATA`, the server uses the place where the downloader
+saves it, from version 5:
+
+| System       | Data file                                                |
+| ------------ | -------------------------------------------------------- |
+| Mac or Linux | `~/.local/share/tailwindplus-downloader/components.json` |
+| Windows      | `%LOCALAPPDATA%\tailwindplus-downloader\components.json` |
+
+If `XDG_DATA_HOME` is set, it replaces `~/.local/share`.
+
+The server also starts before that file exists. Tool calls then tell the model which command you
+need to run, and use the components as soon as they are downloaded.
+
 ### Project settings
 
 `--framework`, `--tailwind-version` and `--mode` describe the project the components are for. They
@@ -273,6 +291,8 @@ cache. The server removes caches of data files that have changed or are gone, an
 removes them all.
 
 ### Updating the data file
+
+To update the components, run the download command again.
 
 A running server moves to a new data file without a restart, whether the file is replaced or a
 symbolic link to it is changed. The first tool call after the change starts the move. Calls return
