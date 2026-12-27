@@ -1,8 +1,10 @@
 import json
+import re
 
 import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ResourceError, ToolError
+from fastmcp.skills import SkillsClientExtension
 from mcp.types import ResourceTemplateReference
 
 from mcp_tailwindplus.server import create_server
@@ -785,3 +787,34 @@ class TestMCPServerIntegration:
                 assert len(component_data["code"]) > 0
                 assert component_data["version"] == "test-server-2025-07-15"
                 assert component_data["name"] is not None
+
+
+class TestSkills:
+    """Test the skills the server provides."""
+
+    @pytest.mark.asyncio
+    async def test_skills_are_listed_and_readable(self, mcp_server):
+        async with Client(mcp_server, extensions=[SkillsClientExtension()]) as client:
+            entries = await client.list_skills()
+            skills = [await client.read_skill(entry.uri) for entry in entries]
+
+        assert sorted(skill.name for skill in skills) == [
+            "build-tailwindplus-page",
+            "update-tailwindplus-components",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_skills_name_tools_that_exist(self, mcp_server):
+        """The tools a skill tells the model to call are the server's."""
+        async with Client(mcp_server, extensions=[SkillsClientExtension()]) as client:
+            tool_names = {tool.name for tool in await client.list_tools()}
+            skills = [
+                await client.read_skill(entry.uri)
+                for entry in await client.list_skills()
+            ]
+
+        for skill in skills:
+            text = skill.files["SKILL.md"].decode()
+            named = set(re.findall(r"`((?:list|get|search|find)_\w+)`", text))
+            assert named
+            assert named <= tool_names

@@ -181,6 +181,16 @@ All tools are read-only.
 - `list_tailwindplus_information`: Return the data file's version, download date and component
   count.
 
+## Skills
+
+For clients that support skills from MCP servers, such as Claude Code, the server provides two. The
+model loads them when a request calls for one, and Claude Code asks for approval first.
+
+- `update-tailwindplus-components`: Update the components already in a project and keep the
+  project's changes, or list the components it uses and which are out of date.
+- `build-tailwindplus-page`: Build a page from components, starting from one of the complete page
+  examples when one fits.
+
 ## Resources
 
 Clients that support resource templates can read components by URI. Each level of the component's
