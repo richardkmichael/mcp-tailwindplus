@@ -3,7 +3,16 @@ name: Tests
 on:
   push:
     branches: [development]
+    # Files the tests do not depend on. Markdown under src/ is not among them,
+    # because it is part of the package.
+    paths-ignore: &untested
+      - .claude/**
+      - .github/ISSUE_TEMPLATE/**
+      - CLAUDE.md
+      - LICENSE
+      - README.md
   pull_request:
+    paths-ignore: *untested
   workflow_dispatch:
 
 permissions:
