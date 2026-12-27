@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import logging
 from dataclasses import asdict
@@ -42,6 +43,7 @@ _ICON = Icon(
 
 # Skills the server provides, each a folder of the package's skills directory.
 _SKILLS = ("build-tailwindplus-page", "update-tailwindplus-components")
+_PREVIEW_VIEWER_URI = "ui://tailwindplus/preview-viewer"
 
 _INSTRUCTIONS = """\
 TailwindPlus component browser - search, list, and retrieve TailwindPlus components by name.
@@ -150,8 +152,8 @@ def create_server(
         ),
         # Listings never change while the server runs, and reads change only when
         # the data file does. The TTL bounds how long a client keeps results from
-        # before a change.
-        cache_ttl=3600,
+        # before a change, including after an update of the server.
+        cache_ttl=300,
         cache_scope="public",
     )
 
@@ -177,7 +179,10 @@ def create_server(
         },
     )
 
-    preview_viewer_uri = "ui://tailwindplus/preview-viewer"
+    # Clients cache the viewer page by its address, so a changed page gets
+    # another one; an old page cannot read the results of a new version.
+    page_hash = hashlib.sha256(get_preview_viewer_html().encode()).hexdigest()[:12]
+    preview_viewer_uri = f"{_PREVIEW_VIEWER_URI}/{page_hash}"
 
     server.tool(
         tailwind_plus_instance.get_component_preview_by_full_name,
@@ -191,23 +196,26 @@ def create_server(
         app=AppConfig(resource_uri=preview_viewer_uri),
     )
 
-    server.resource(
-        preview_viewer_uri,
-        name="TailwindPlus Preview Viewer",
-        description="MCP Apps viewer for rendering TailwindPlus component previews",
-        tags={"app", "preview", "viewer"},
-        app=AppConfig(
-            csp=ResourceCSP(
-                resource_domains=[
-                    "https://rsms.me",
-                    "https://cdn.jsdelivr.net",
-                    "https://tailwindcss.com",
-                    "https://unpkg.com",
-                    "https://images.unsplash.com",
-                ],
+    # The address without the hash is the one earlier versions gave, which a
+    # client's cached tool list may still have.
+    for uri in (preview_viewer_uri, _PREVIEW_VIEWER_URI):
+        server.resource(
+            uri,
+            name="TailwindPlus Preview Viewer",
+            description="MCP Apps viewer for rendering TailwindPlus component previews",
+            tags={"app", "preview", "viewer"},
+            app=AppConfig(
+                csp=ResourceCSP(
+                    resource_domains=[
+                        "https://rsms.me",
+                        "https://cdn.jsdelivr.net",
+                        "https://tailwindcss.com",
+                        "https://unpkg.com",
+                        "https://images.unsplash.com",
+                    ],
+                ),
             ),
-        ),
-    )(get_preview_viewer_html)
+        )(get_preview_viewer_html)
 
     server.tool(
         tailwind_plus_instance.search_component_names,

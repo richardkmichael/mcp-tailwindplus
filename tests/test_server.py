@@ -438,13 +438,13 @@ class TestMCPServerMetadata:
 
     @pytest.mark.asyncio
     async def test_cache_hints(self, mcp_server):
-        """Test that listings and reads carry public one-hour cache hints."""
+        """Test that listings and reads carry public five-minute cache hints."""
         async with Client(mcp_server) as client:
             tools = await client.list_tools_mcp()
             viewer = await client.read_resource_mcp("ui://tailwindplus/preview-viewer")
 
         for result in (tools, viewer):
-            assert result.ttl_ms == 3_600_000
+            assert result.ttl_ms == 300_000
             assert result.cache_scope == "public"
 
 
@@ -493,7 +493,34 @@ class TestMCPAppsPreviewViewer:
         )
         tool_meta = preview_tool.meta or {}
         ui_meta = tool_meta.get("ui", tool_meta.get("fastmcp", {}).get("ui", {}))
-        assert ui_meta.get("resourceUri") == "ui://tailwindplus/preview-viewer"
+        uri = ui_meta.get("resourceUri")
+        assert uri.startswith("ui://tailwindplus/preview-viewer/")
+
+        page = await mcp_server.read_resource(uri)
+        unversioned = await mcp_server.read_resource("ui://tailwindplus/preview-viewer")
+        assert page.contents[0].content == unversioned.contents[0].content
+
+    @pytest.mark.asyncio
+    async def test_changed_viewer_page_has_another_address(
+        self, data_file, tmp_path, monkeypatch
+    ):
+        """Clients cache the page by its address, so a changed page needs
+        another one to be read."""
+
+        async def viewer_uri():
+            with TailwindPlus(data_file, cache_dir=str(tmp_path)) as tailwind_plus:
+                tools = await create_server(tailwind_plus).list_tools()
+            [uri] = {
+                t.meta["ui"]["resourceUri"] for t in tools if "ui" in (t.meta or {})
+            }
+            return uri
+
+        first = await viewer_uri()
+        assert await viewer_uri() == first
+        monkeypatch.setattr(
+            "mcp_tailwindplus.server.get_preview_viewer_html", lambda: "changed"
+        )
+        assert await viewer_uri() != first
 
     @pytest.mark.asyncio
     async def test_twplus_preview_resource_uses_text_html(self, mcp_server):
