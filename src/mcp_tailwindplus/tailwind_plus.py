@@ -24,8 +24,6 @@ from multiprocessing.process import BaseProcess
 from pathlib import Path
 from typing import Annotated, BinaryIO
 
-import orjson
-
 try:
     import fcntl
 except ImportError:  # Windows
@@ -539,9 +537,7 @@ class TailwindPlus:
         records the earlier status and is rebuilt.
         """
         data_stat = os.stat(data_file)
-        # The data file is hundreds of megabytes; orjson parses it about three
-        # times faster than the json module.
-        raw_data = orjson.loads(Path(data_file).read_bytes())
+        raw_data = json.loads(Path(data_file).read_bytes())
         downloader_version = raw_data["downloader_version"]
         if Version(downloader_version) < Version("3.0.0-rc1"):
             raise ValueError(
