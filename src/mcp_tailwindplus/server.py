@@ -134,8 +134,9 @@ def create_server(
         instructions=_instructions(
             project_framework, project_tailwind_version, project_mode
         ),
-        # Listings and reads never change while the server runs. The TTL bounds how
-        # long a client keeps results after a restart with a newer data file.
+        # Listings never change while the server runs, and reads change only when
+        # the data file does. The TTL bounds how long a client keeps results from
+        # before a change.
         cache_ttl=3600,
         cache_scope="public",
     )
@@ -229,7 +230,7 @@ def create_server(
 
     server.tool(
         tailwind_plus_instance.list_tailwindplus_information,
-        description="Get TailwindPlus metadata information including version, download date, component count, etc.",
+        description="Get TailwindPlus metadata information including version, download date, component count, etc. Also reports a changed data file that could not be used",
         tags={"info", "metadata", "version"},
         annotations={
             "title": "List TailwindPlus Information",
