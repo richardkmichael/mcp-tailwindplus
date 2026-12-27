@@ -10,7 +10,7 @@ from importlib.metadata import version
 
 __version__ = version("mcp-tailwindplus")
 
-from platformdirs import user_cache_dir
+from platformdirs import user_cache_dir, user_data_dir
 
 from .tailwind_plus import Framework, Mode, TailwindPlus, TailwindVersion
 
@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 FRAMEWORK_CHOICES = [framework.value for framework in Framework]
 TAILWIND_VERSION_CHOICES = [version.value for version in TailwindVersion]
+_DOWNLOAD_COMMAND = "npx github:richardkmichael/tailwindplus-downloader#latest"
 # 'none' is not a project choice: it is the only mode of eCommerce components.
 MODE_CHOICES = [mode.value for mode in Mode if mode is not Mode.NONE]
 
@@ -26,7 +27,8 @@ def main():
     """Main entry point - start the MCP TailwindPlus server."""
     parser = argparse.ArgumentParser(
         description="MCP TailwindPlus - FastMCP server for browsing TailwindPlus components",
-        epilog="If --tailwindplus-data is not provided, the MCP_TAILWINDPLUS_DATA environment variable will be used.",
+        epilog="If --tailwindplus-data is not provided, the MCP_TAILWINDPLUS_DATA environment variable will be used, "
+        f"and otherwise {_default_data_file()}.",
     )
     parser.add_argument(
         "--tailwindplus-data",
@@ -100,18 +102,16 @@ def main():
         _clear_cache()
         sys.exit(0)
 
-    # Determine data file path: command line > environment > error
+    # Determine data file path: command line > environment > default
     data_file = args.tailwindplus_data or os.environ.get("MCP_TAILWINDPLUS_DATA")
 
+    missing_data_file_message = None
     if not data_file:
-        parser.error(
-            "No TailwindPlus data file specified.\n\n"
-            "Please provide the data file path using either:\n"
-            "  --tailwindplus-data /path/to/data.json\n"
-            "  MCP_TAILWINDPLUS_DATA=/path/to/data.json"
-        )
-
-    if not os.path.exists(data_file):
+        # The components may not be downloaded yet, so serve without them, and
+        # have tool calls say how to download them.
+        data_file = _default_data_file()
+        missing_data_file_message = _missing_data_file_message(data_file)
+    elif not os.path.exists(data_file):
         parser.error(f"TailwindPlus data file not found: {data_file}")
 
     project_framework = _project_setting(
@@ -137,7 +137,11 @@ def main():
     try:
         # Building a cache takes a few seconds; serving starts meanwhile, and
         # tool calls wait for it.
-        with TailwindPlus(data_file, build_in_background=True) as tailwind_plus:
+        with TailwindPlus(
+            data_file,
+            build_in_background=True,
+            missing_data_file_message=missing_data_file_message,
+        ) as tailwind_plus:
             mcp_server = create_server(
                 tailwind_plus,
                 version=__version__,
@@ -172,6 +176,31 @@ def main():
         else:
             print(f"Error starting server: {e}", file=sys.stderr)
         sys.exit(1)
+
+
+def _default_data_file() -> str:
+    """Return the path where the TailwindPlus Downloader saves the components."""
+    if sys.platform == "win32":
+        data_dir = user_data_dir("tailwindplus-downloader", appauthor=False)
+    else:
+        # On macOS too, unlike platformdirs.
+        data_home = os.environ.get("XDG_DATA_HOME") or os.path.expanduser(
+            "~/.local/share"
+        )
+        data_dir = os.path.join(data_home, "tailwindplus-downloader")
+    return os.path.join(data_dir, "components.json")
+
+
+def _missing_data_file_message(data_file: str) -> str:
+    """Return what the model is told when no components are downloaded."""
+    return (
+        "The TailwindPlus components are not downloaded yet. Ask the user to run "
+        f"this command in a terminal:\n\n{_DOWNLOAD_COMMAND}\n\n"
+        "It needs Node.js, asks for their TailwindPlus login, and saves the components as "
+        f"{data_file}. The user must run it themselves, and must not share the "
+        "login in this conversation. When it is done, call this tool again. No "
+        "restart is needed."
+    )
 
 
 def _project_setting[SettingT: Enum](

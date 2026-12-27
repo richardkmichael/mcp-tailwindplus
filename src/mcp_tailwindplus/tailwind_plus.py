@@ -220,6 +220,10 @@ class ComponentNotFoundError(Exception):
         super().__init__(message)
 
 
+class DataFileMissingError(Exception):
+    """Raised by calls made while there is no data file yet."""
+
+
 class _DataFileVersion(NamedTuple):
     """A version of a data file: a change to the file, or to a symbolic link
     in its path, makes another."""
@@ -409,6 +413,7 @@ class TailwindPlus:
         data_file: str,
         cache_dir: str | None = None,
         build_in_background: bool = False,
+        missing_data_file_message: str | None = None,
     ):
         """Open the cache of a data file, building it first if it is missing.
 
@@ -422,11 +427,16 @@ class TailwindPlus:
         moving to the cache of its new version in a thread, building it if
         needed. Calls read the previous version until then, and go on reading
         it if the new version is invalid.
+
+        A missing data file raises here, unless missing_data_file_message is
+        given. Calls then raise DataFileMissingError with that message until the
+        file exists, and the first call after that waits for its cache.
         """
         self._data_file = os.path.abspath(data_file)
         self._cache_dir = cache_dir or user_cache_dir("mcp-tailwindplus")
         self._build_in_background = build_in_background
         self._cache: _OpenCache | None = None
+        self._data_file_version: _DataFileVersion | None = None
         self._error: Exception | None = None
         self._closed = False
         # Set once the first cache is open or its build has failed.
@@ -435,6 +445,11 @@ class TailwindPlus:
         self._opening_thread: threading.Thread | None = None
         # Guards the attributes above against changes in several threads.
         self._lock = threading.Lock()
+
+        if missing_data_file_message and not os.path.exists(self._data_file):
+            self._error = DataFileMissingError(missing_data_file_message)
+            self._opened.set()
+            return
 
         for attempts_left in reversed(range(_OPEN_ATTEMPTS)):
             # The latest version opened, being opened, or found invalid.
@@ -596,12 +611,16 @@ class TailwindPlus:
         """
         self._opened.wait()
         self._open_changed_data_file()
+        # Without a previous version to read, a changed data file is waited for.
+        self._opened.wait()
         with self._lock:
             cache, error = self._cache, self._error
         if cache is not None:
             return cache
         if error is None:
             raise RuntimeError("The TailwindPlus cache is closed")
+        if isinstance(error, DataFileMissingError):
+            raise DataFileMissingError(str(error))
         raise RuntimeError(
             f"The TailwindPlus cache could not be built: {error}"
         ) from error
@@ -633,6 +652,9 @@ class TailwindPlus:
                 logger.warning("The changed data file is not opened yet: %s", error)
                 return
             self._data_file_version = version
+            if self._cache is None:
+                # The thread sets it with the lock held, so not before this.
+                self._opened.clear()
 
     @property
     def version(self) -> str:
