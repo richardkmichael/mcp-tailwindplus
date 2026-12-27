@@ -64,3 +64,14 @@ To call the tools and read the schemas, use the
 ```bash
 MCP_TAILWINDPLUS_DATA=/path/to/data.json npx @modelcontextprotocol/inspector uv run mcp-tailwindplus
 ```
+
+## Building the Claude Desktop extension
+
+```bash
+uv run desktop-extension/build.py
+```
+
+This writes `dist/mcp-tailwindplus.mcpb`, an
+[MCP bundle](https://github.com/modelcontextprotocol/mcpb) of the working tree, including
+uncommitted changes. To test it, double-click it. Publishing a release on GitHub runs a workflow
+that builds the bundle and attaches it to the release.

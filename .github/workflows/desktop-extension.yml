@@ -1,0 +1,24 @@
+name: Desktop extension
+
+# Attaches the Claude Desktop extension to each release, pre-releases included.
+# Drafts have it once they are published.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv run --no-project --python 3.13 desktop-extension/build.py
+      - run: npx --yes @anthropic-ai/mcpb@2.1.2 info dist/mcp-tailwindplus.mcpb
+      - run: gh release upload "$TAG" dist/mcp-tailwindplus.mcpb --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
