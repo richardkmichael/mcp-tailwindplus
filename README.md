@@ -123,7 +123,8 @@ The server completes each parameter for clients that ask, one name level at a ti
 
 ## Installation
 
-Each setup needs `uv` and a data file, as described in [Quick start](#quick-start).
+Each setup needs a data file and, except for the Claude Desktop extension, `uv`. See
+[Quick start](#quick-start).
 
 ### Claude Code
 
@@ -163,8 +164,20 @@ path of their own data file before starting Claude Code.
 <details>
 <summary>Set up Claude Desktop</summary>
 
-There are two ways to add the server. The configuration file is recommended, because it needs no
-tunnel and does not make the server reachable from the internet.
+There are three ways to add the server. The extension is the easiest.
+
+#### Extension
+
+1. Download
+   [mcp-tailwindplus.mcpb](https://github.com/richardkmichael/mcp-tailwindplus/releases/latest/download/mcp-tailwindplus.mcpb).
+2. Double-click the file, or drag it into the Claude Desktop window, and click Install.
+3. Download the components with the command shown on the install screen, unless you have them.
+4. Turn the extension on. If your data file is not in the [default location](#data-file), choose it
+   in the extension's settings.
+
+You do not need `uv`, because Claude Desktop provides it. The installation downloads Python and the
+server's dependencies, which can take a few minutes. To update, download and install the newest
+file.
 
 #### Configuration file
 
