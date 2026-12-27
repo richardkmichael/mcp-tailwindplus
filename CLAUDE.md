@@ -25,6 +25,8 @@ The project separates domain logic from MCP wiring:
   methods as FastMCP tools/resources with metadata (descriptions, tags, annotations).
 - `src/mcp_tailwindplus/preview_viewer.py` — the MCP Apps viewer page that renders the preview
   tool's results in the client.
+- `src/mcp_tailwindplus/skills/` — the skills the server provides to clients, one folder each. They
+  are not skills for working on this project, which are in `.claude/skills/`.
 - `src/mcp_tailwindplus/__init__.py` — entrypoint, CLI argument parsing.
 
 This decoupling is intentional: `test_tailwind_plus.py` tests domain logic in isolation (no

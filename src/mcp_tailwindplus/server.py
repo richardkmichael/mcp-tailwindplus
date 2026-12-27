@@ -5,8 +5,9 @@ from dataclasses import asdict
 from enum import Enum
 from importlib.metadata import metadata
 
-from fastmcp import FastMCP
+from fastmcp import FastMCP, Skill
 from fastmcp.apps import AppConfig, ResourceCSP
+from fastmcp.skills.provider import SkillCatalogProvider
 from mcp.types import (
     CompletionArgument,
     CompletionContext,
@@ -38,6 +39,9 @@ _ICON = Icon(
     mime_type="image/svg+xml",
     sizes=["any"],
 )
+
+# Skills the server provides, each a folder of the package's skills directory.
+_SKILLS = ("build-tailwindplus-page", "update-tailwindplus-components")
 
 _INSTRUCTIONS = """\
 TailwindPlus component browser - search, list, and retrieve TailwindPlus components by name.
@@ -374,6 +378,15 @@ def create_server(
         return _matching_choices(choices, argument.value)
 
     server.add_completion_handler(complete_component_argument)
+
+    server.add_provider(
+        SkillCatalogProvider(
+            [
+                Skill.from_package("mcp_tailwindplus", f"skills/{name}")
+                for name in _SKILLS
+            ]
+        )
+    )
 
     return server
 
