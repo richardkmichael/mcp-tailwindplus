@@ -1,14 +1,18 @@
+import asyncio
 import json
+import os
 import re
 
 import pytest
 from fastmcp import Client
 from fastmcp.apps import UI_EXTENSION_ID
+from fastmcp.client.messages import MessageHandler
 from fastmcp.exceptions import ResourceError, ToolError
 from fastmcp.skills import SkillsClientExtension
 from mcp.client import advertise
 from mcp.types import ResourceTemplateReference
 
+import mcp_tailwindplus.server as server_module
 from mcp_tailwindplus.server import create_server
 from mcp_tailwindplus.tailwind_plus import (
     Framework,
@@ -856,6 +860,75 @@ class TestMCPServerIntegration:
                 assert len(component_data["code"]) > 0
                 assert component_data["version"] == "test-server-2025-07-15"
                 assert component_data["name"] is not None
+
+
+class TestMissingDataFile:
+    """Test a server whose components are not downloaded yet."""
+
+    @pytest.fixture
+    def missing_file(self, tmp_path):
+        return tmp_path / "later" / "components.json"
+
+    @pytest.fixture
+    def waiting_server(self, missing_file, tmp_path, monkeypatch):
+        monkeypatch.setattr(server_module, "_DATA_FILE_CHECK_SECONDS", 0.01)
+        with TailwindPlus(
+            str(missing_file),
+            cache_dir=str(tmp_path / "cache"),
+            missing_data_file_message="Download it",
+        ) as tailwind_plus:
+            yield create_server(tailwind_plus)
+
+    @staticmethod
+    def _download(data_file, missing_file):
+        missing_file.parent.mkdir()
+        os.replace(data_file, missing_file)
+
+    @pytest.mark.asyncio
+    async def test_lists_nothing(self, waiting_server):
+        assert waiting_server.instructions == "Download it"
+        extensions = [SkillsClientExtension()]
+        async with Client(waiting_server, extensions=extensions) as client:
+            assert await client.list_tools() == []
+            assert await client.list_resources() == []
+            assert await client.list_resource_templates() == []
+            assert await client.list_skills() == []
+            assert (await client.list_tools_mcp()).ttl_ms != 300_000
+
+    @pytest.mark.asyncio
+    async def test_subscribed_clients_are_told_of_the_tools(
+        self, waiting_server, data_file, missing_file
+    ):
+        extensions = [SkillsClientExtension()]
+        async with Client(waiting_server, extensions=extensions) as client:
+            async with client.listen(tools_list_changed=True) as subscription:
+                self._download(data_file, missing_file)
+                async with asyncio.timeout(10):
+                    await anext(aiter(subscription))
+            assert await client.list_tools()
+            assert await client.list_resources()
+            assert await client.list_resource_templates()
+            assert await client.list_skills()
+        assert "search_component_names" in waiting_server.instructions
+
+    @pytest.mark.asyncio
+    async def test_clients_with_a_handshake_are_told_of_the_tools(
+        self, waiting_server, data_file, missing_file
+    ):
+        told = asyncio.Event()
+
+        class Handler(MessageHandler):
+            async def on_tool_list_changed(self, message):
+                told.set()
+
+        async with Client(
+            waiting_server, mode="legacy", message_handler=Handler()
+        ) as client:
+            assert await client.list_tools() == []
+            self._download(data_file, missing_file)
+            async with asyncio.timeout(10):
+                await told.wait()
+            assert await client.list_tools()
 
 
 class TestSkills:

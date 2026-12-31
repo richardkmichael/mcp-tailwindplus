@@ -1,7 +1,10 @@
+import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import logging
+from collections.abc import AsyncIterator
 from dataclasses import asdict
 from enum import Enum
 from importlib.metadata import metadata
@@ -11,11 +14,14 @@ from fastmcp.apps import UI_EXTENSION_ID, AppConfig, ResourceCSP
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.skills.provider import SkillCatalogProvider
 from fastmcp.tools import ToolResult
+from mcp.server.session import ServerSession
 from mcp.types import (
     CallToolRequestParams,
     CompletionArgument,
     CompletionContext,
     Icon,
+    InitializeRequest,
+    InitializeResult,
     PromptReference,
     ResourceTemplateReference,
 )
@@ -46,6 +52,10 @@ _ICON = Icon(
 
 # Skills the server provides, each a folder of the package's skills directory.
 _SKILLS = ("build-tailwindplus-page", "update-tailwindplus-components")
+
+# Everything the server lists; it has no prompts.
+_LISTED_COMPONENTS = {"tool", "resource", "template"}
+_DATA_FILE_CHECK_SECONDS = 2
 
 _PREVIEW_TOOL = "get_component_preview_by_full_name"
 _PREVIEW_VIEWER_URI = "ui://tailwindplus/preview-viewer"
@@ -166,6 +176,61 @@ class _RenderedPreviews(Middleware):
         )
 
 
+class _DataFileArrival(Middleware):
+    """List nothing until the data file exists, then tell clients that the lists
+    changed.
+
+    Tools that cannot work would only mislead the model, and a server that
+    refused to start would look like a fault to debug.
+    """
+
+    def __init__(self, tailwind_plus_instance: TailwindPlus, instructions: str):
+        self._tailwind_plus = tailwind_plus_instance
+        # The server's instructions once the file exists.
+        self._instructions = instructions
+        self._arrived = False
+        # Clients that connected with a handshake, as those before protocol
+        # version 2026-07-28 do. Later ones subscribe to changes instead.
+        self._sessions: list[ServerSession] = []
+
+    async def on_initialize(
+        self,
+        context: MiddlewareContext[InitializeRequest],
+        call_next: CallNext[InitializeRequest, InitializeResult | None],
+    ) -> InitializeResult | None:
+        if not self._arrived and context.fastmcp_context is not None:
+            self._sessions.append(context.fastmcp_context.session)
+        return await call_next(context)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(self, server: FastMCP) -> AsyncIterator[None]:
+        """Wait for the data file while the server runs."""
+        waiting = asyncio.create_task(self._list_once_it_exists(server))
+        try:
+            yield
+        finally:
+            waiting.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await waiting
+
+    async def _list_once_it_exists(self, server: FastMCP) -> None:
+        # In a thread, because the file may be on a slow network filesystem.
+        while await asyncio.to_thread(self._tailwind_plus.missing_data_file_message):
+            await asyncio.sleep(_DATA_FILE_CHECK_SECONDS)
+        self._arrived = True
+        server.instructions = self._instructions
+        server.enable(components=_LISTED_COMPONENTS)
+        await server.notify_tools_changed()
+        await server.notify_resources_changed()
+        for session in self._sessions:
+            try:
+                await session.send_tool_list_changed()
+                await session.send_resource_list_changed()
+            except Exception:
+                logger.exception("A client was not told that the lists changed")
+        self._sessions.clear()
+
+
 def create_server(
     tailwind_plus_instance: TailwindPlus,
     version: str = "",
@@ -178,22 +243,39 @@ def create_server(
     The project's framework, Tailwind version and mode, when given, are named in
     the server instructions and offered first when clients complete resource
     template parameters.
+
+    While the instance's data file is missing, the server lists nothing, and its
+    instructions are the instance's message for that.
     """
+
+    instructions = _instructions(
+        project_framework, project_tailwind_version, project_mode
+    )
+    missing_data_file_message = tailwind_plus_instance.missing_data_file_message()
+    data_file_arrival = (
+        _DataFileArrival(tailwind_plus_instance, instructions)
+        if missing_data_file_message
+        else None
+    )
 
     server = FastMCP(
         name="tailwindplus",
         version=version,
         website_url=_homepage_url(),
         icons=[_ICON],
-        instructions=_instructions(
-            project_framework, project_tailwind_version, project_mode
-        ),
-        # Listings never change while the server runs, and reads change only when
-        # the data file does. The TTL bounds how long a client keeps results from
-        # before a change, including after an update of the server.
-        cache_ttl=300,
-        cache_scope="public",
+        instructions=missing_data_file_message or instructions,
+        # Listings change only when a missing data file arrives, so without one
+        # clients are not told to keep them. Reads change only when the data file
+        # does. The TTL bounds how long a client keeps results from before a
+        # change, including after an update of the server.
+        cache_ttl=None if data_file_arrival else 300,
+        cache_scope=None if data_file_arrival else "public",
+        lifespan=data_file_arrival.lifespan if data_file_arrival else None,
     )
+
+    if data_file_arrival:
+        server.disable(components=_LISTED_COMPONENTS)
+        server.add_middleware(data_file_arrival)
 
     server.add_middleware(_RenderedPreviews())
 

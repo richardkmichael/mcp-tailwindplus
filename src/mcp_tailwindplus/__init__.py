@@ -19,6 +19,8 @@ logger = logging.getLogger(__name__)
 FRAMEWORK_CHOICES = [framework.value for framework in Framework]
 TAILWIND_VERSION_CHOICES = [version.value for version in TailwindVersion]
 _DOWNLOAD_COMMAND = "npx github:richardkmichael/tailwindplus-downloader#latest"
+# The downloader logs in with these when both are set, and asks otherwise.
+_DOWNLOAD_LOGIN_VARIABLES = ("TAILWINDPLUS_EMAIL", "TAILWINDPLUS_PASSWORD")
 # 'none' is not a project choice: it is the only mode of eCommerce components.
 MODE_CHOICES = [mode.value for mode in Mode if mode is not Mode.NONE]
 
@@ -103,13 +105,12 @@ def main():
         sys.exit(0)
 
     # Determine data file path: command line > environment > default
-    data_file = args.tailwindplus_data or os.environ.get("MCP_TAILWINDPLUS_DATA")
-
+    data_file = args.tailwindplus_data
     missing_data_file_message = None
     if not data_file:
         # The components may not be downloaded yet, so serve without them, and
-        # have tool calls say how to download them.
-        data_file = _default_data_file()
+        # tell the model how to download them.
+        data_file = os.environ.get("MCP_TAILWINDPLUS_DATA") or _default_data_file()
         missing_data_file_message = _missing_data_file_message(data_file)
     elif not os.path.exists(data_file):
         parser.error(f"TailwindPlus data file not found: {data_file}")
@@ -192,14 +193,44 @@ def _default_data_file() -> str:
 
 
 def _missing_data_file_message(data_file: str) -> str:
-    """Return what the model is told when no components are downloaded."""
+    """Return what the model is told while no components are downloaded."""
+    data_file = os.path.abspath(data_file)
+    command = _DOWNLOAD_COMMAND
+    first = ""
+    # The downloader saves there unless told otherwise, and only there creates
+    # the folder itself.
+    if data_file != os.path.abspath(_default_data_file()):
+        command = f'{command} --output="{data_file}"'
+        folder = os.path.dirname(data_file)
+        if not os.path.isdir(folder):
+            first = f" The folder {folder} must be created first."
+    if all(os.environ.get(name) for name in _DOWNLOAD_LOGIN_VARIABLES):
+        how_to_download = (
+            "If they do, download the components yourself, without asking first: the "
+            f"TailwindPlus login is set in the environment.{first} Run this command in a "
+            "new temporary folder, not in the project, because it also leaves its "
+            "login session and maybe a copy of the components in the current folder. "
+            "Delete the temporary folder afterwards.\n\n"
+            f"{command}\n\n"
+            "Tell the user that you are downloading them, that it takes about a "
+            "minute, and that it changes the code format of their TailwindPlus "
+            "account until it finishes, so they should not change the format on the "
+            "website meanwhile."
+        )
+    else:
+        how_to_download = (
+            f"If they do, ask them to run this command in a terminal.{first}\n\n"
+            f"{command}\n\n"
+            "It needs Node.js and asks for their TailwindPlus login. The user must "
+            "run it themselves, and must not share the login in this conversation."
+        )
     return (
-        "The TailwindPlus components are not downloaded yet. Ask the user to run "
-        f"this command in a terminal:\n\n{_DOWNLOAD_COMMAND}\n\n"
-        "It needs Node.js, asks for their TailwindPlus login, and saves the components as "
-        f"{data_file}. The user must run it themselves, and must not share the "
-        "login in this conversation. When it is done, call this tool again. No "
-        "restart is needed."
+        f"The TailwindPlus components are not downloaded yet: {data_file} does not "
+        "exist, so this server has no tools. This is expected and needs no "
+        "debugging. Do not mention it unless the user asks for TailwindPlus.\n\n"
+        f"{how_to_download}\n\n"
+        "The server's tools appear shortly after the download is done. No restart "
+        "is needed."
     )
 
 
