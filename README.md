@@ -140,17 +140,16 @@ To set the project's framework, Tailwind CSS version and theme mode, add
 
 #### Plugin
 
-The server is also a Claude Code plugin:
+The server is also a Claude Code plugin. Install it with project scope, from the project's folder, so
+that it loads in that project and no other:
 
-```
-/plugin install tailwindplus --marketplace richardkmichael/mcp-tailwindplus
+```bash
+claude plugin marketplace add --scope project richardkmichael/mcp-tailwindplus
+claude plugin install tailwindplus@mcp-tailwindplus --scope project
 ```
 
-A plugin turned on for your claude.ai account, at
-[claude.ai/customize/plugins](https://claude.ai/customize/plugins), also loads in Claude Code's cloud
-sessions, which do not have the servers set up on your computer. Set `MCP_TAILWINDPLUS_DATA` in the
-[cloud environment](https://code.claude.com/docs/en/cloud-environments) to a data file that its
-sessions can read.
+Both commands write to the project's `.claude/settings.json`. Commit that file to share the plugin
+with everyone who works on the project.
 
 The plugin takes its settings from [environment variables](#configuration). Use it instead of a
 server added with `claude mcp add`, not as well as one.
