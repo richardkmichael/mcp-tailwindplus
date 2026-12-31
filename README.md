@@ -269,8 +269,16 @@ saves it, from version 5:
 
 If `XDG_DATA_HOME` is set, it replaces `~/.local/share`.
 
-The server also starts before that file exists. Tool calls then tell the model which command you
-need to run, and use the components as soon as they are downloaded.
+The server also starts before that file, or the one `MCP_TAILWINDPLUS_DATA` names, exists. It then
+has no tools, and its instructions tell the model how to download the components, if you ask for
+TailwindPlus:
+
+- If the environment variables `TAILWINDPLUS_EMAIL` and `TAILWINDPLUS_PASSWORD` are set, which the
+  downloader logs in with, the model runs the downloader itself and tells you so.
+- Otherwise, the model gives you the command to run.
+
+The tools appear once the components are downloaded, without a restart. A missing file named with
+`--tailwindplus-data` is an error instead.
 
 ### Project settings
 

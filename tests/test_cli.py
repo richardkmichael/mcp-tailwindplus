@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import http.client
 import json
 import os
@@ -10,10 +11,15 @@ import time
 import pytest
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
-from fastmcp.exceptions import ToolError
 
 import mcp_tailwindplus
-from mcp_tailwindplus import FRAMEWORK_CHOICES, _default_data_file, _project_setting
+from mcp_tailwindplus import (
+    _DOWNLOAD_LOGIN_VARIABLES,
+    FRAMEWORK_CHOICES,
+    _default_data_file,
+    _missing_data_file_message,
+    _project_setting,
+)
 from mcp_tailwindplus.tailwind_plus import Framework
 
 
@@ -26,7 +32,8 @@ def isolated_cache_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
-    monkeypatch.delenv("MCP_TAILWINDPLUS_DATA", raising=False)
+    for name in ("MCP_TAILWINDPLUS_DATA", *_DOWNLOAD_LOGIN_VARIABLES):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("WIN_PD_OVERRIDE_LOCAL_APPDATA", str(tmp_path / "appdata"))
 
 
@@ -109,31 +116,80 @@ def test_invalid_project_setting_environment_is_rejected(
     assert "Error starting server" not in result.stderr
 
 
-@pytest.mark.parametrize("args", [[], ["--tailwindplus-data="]])
-async def test_components_downloaded_while_serving_are_used(args, data_file, tmp_path):
-    """Without a data file, the server starts, tells how to download one to the
-    default path, and uses it once it is there."""
+async def _assert_used_once_downloaded(data_file, download_path, *args):
+    """Assert that a server started without components has no tools and says
+    where it expects them, and has its tools once they are there."""
     transport = StdioTransport(
         command=sys.executable,
         args=["-c", "from mcp_tailwindplus import main; main()", *args],
         env=dict(os.environ),
     )
-    async with Client(transport) as client:
-        with pytest.raises(ToolError) as error:
-            await client.call_tool("list_component_names", {})
-        assert "npx github:richardkmichael/tailwindplus-downloader" in str(error.value)
+    async with Client(transport, mode="legacy") as client:
+        assert await client.list_tools() == []
+        instructions = client.initialize_result.instructions
+        assert "npx github:richardkmichael/tailwindplus-downloader" in instructions
+        assert str(download_path) in instructions
 
-        default = (
-            tmp_path / "appdata" / "tailwindplus-downloader" / "components.json"
-            if sys.platform == "win32"
-            else tmp_path / "home/.local/share/tailwindplus-downloader/components.json"
-        )
-        assert str(default) in str(error.value)
-        default.parent.mkdir(parents=True)
-        os.replace(data_file, default)
+        download_path.parent.mkdir(parents=True)
+        os.replace(data_file, download_path)
+        for _ in range(100):
+            if await client.list_tools():
+                break
+            await asyncio.sleep(0.1)
 
         result = await client.call_tool("list_component_names", {})
         assert result.data == ["Application UI.Elements.Badges.Simple"]
+
+
+@pytest.mark.parametrize("args", [[], ["--tailwindplus-data="]])
+async def test_components_downloaded_while_serving_are_used(args, data_file, tmp_path):
+    """Without a data file, the default path is used once it is there."""
+    default = (
+        tmp_path / "appdata" / "tailwindplus-downloader" / "components.json"
+        if sys.platform == "win32"
+        else tmp_path / "home/.local/share/tailwindplus-downloader/components.json"
+    )
+    await _assert_used_once_downloaded(data_file, default, *args)
+
+
+async def test_missing_data_file_from_the_environment_is_awaited(
+    data_file, tmp_path, monkeypatch
+):
+    path = tmp_path / "shared" / "components.json"
+    monkeypatch.setenv("MCP_TAILWINDPLUS_DATA", str(path))
+    await _assert_used_once_downloaded(data_file, path)
+
+
+def test_download_command_saves_where_the_server_looks(tmp_path):
+    """The downloader creates only the folder of its default location."""
+    assert "--output" not in _missing_data_file_message(_default_data_file())
+
+    elsewhere = tmp_path / "components.json"
+    message = _missing_data_file_message(str(elsewhere))
+    assert f'--output="{elsewhere}"' in message
+    assert "must be created first" not in message
+
+    message = _missing_data_file_message(str(tmp_path / "new" / "components.json"))
+    assert f"The folder {tmp_path / 'new'} must be created first" in message
+
+
+@pytest.mark.parametrize(
+    ("variables", "model_downloads"),
+    [
+        ({}, False),
+        ({"TAILWINDPLUS_EMAIL": "a@example.com"}, False),
+        ({"TAILWINDPLUS_EMAIL": "a@example.com", "TAILWINDPLUS_PASSWORD": ""}, False),
+        ({"TAILWINDPLUS_EMAIL": "a@example.com", "TAILWINDPLUS_PASSWORD": "b"}, True),
+    ],
+)
+def test_model_downloads_only_with_a_login(variables, model_downloads, monkeypatch):
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    message = _missing_data_file_message("components.json")
+
+    assert ("without asking first" in message) is model_downloads
+    assert ("must run it themselves" in message) is not model_downloads
+    assert "a@example.com" not in message
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no XDG folders")

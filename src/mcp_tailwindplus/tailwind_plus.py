@@ -656,6 +656,15 @@ class TailwindPlus:
                 # The thread sets it with the lock held, so not before this.
                 self._opened.clear()
 
+    def missing_data_file_message(self) -> str | None:
+        """Return the message given for a missing data file, until the file
+        exists, and start opening the file once it does."""
+        self._open_changed_data_file()
+        with self._lock:
+            if self._opened.is_set() and isinstance(self._error, DataFileMissingError):
+                return str(self._error)
+        return None
+
     @property
     def version(self) -> str:
         """The version of the TailwindPlus data."""
