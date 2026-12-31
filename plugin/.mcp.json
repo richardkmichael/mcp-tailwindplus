@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "tailwindplus": {
+      "command": "uvx",
+      "args": ["git+https://github.com/richardkmichael/mcp-tailwindplus@latest"]
+    }
+  }
+}

@@ -138,6 +138,23 @@ To set the project's framework, Tailwind CSS version and theme mode, add
 [project settings](#project-settings) to the end of the command, for example
 `--framework react --tailwind-version 4 --mode system`.
 
+#### Plugin
+
+The server is also a Claude Code plugin:
+
+```
+/plugin install tailwindplus --marketplace richardkmichael/mcp-tailwindplus
+```
+
+A plugin turned on for your claude.ai account, at
+[claude.ai/customize/plugins](https://claude.ai/customize/plugins), also loads in Claude Code's cloud
+sessions, which do not have the servers set up on your computer. Set `MCP_TAILWINDPLUS_DATA` in the
+[cloud environment](https://code.claude.com/docs/en/cloud-environments) to a data file that its
+sessions can read.
+
+The plugin takes its settings from [environment variables](#configuration). Use it instead of a
+server added with `claude mcp add`, not as well as one.
+
 #### Shared team configuration
 
 <details>

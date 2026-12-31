@@ -1,0 +1,11 @@
+{
+  "name": "tailwindplus",
+  "displayName": "TailwindPlus",
+  "description": "Search, preview and retrieve TailwindPlus components, once you have downloaded them with your license",
+  "author": {
+    "name": "Richard Michael"
+  },
+  "homepage": "https://github.com/richardkmichael/mcp-tailwindplus",
+  "repository": "https://github.com/richardkmichael/mcp-tailwindplus",
+  "license": "MIT"
+}

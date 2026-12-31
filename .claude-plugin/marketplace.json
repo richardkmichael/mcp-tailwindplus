@@ -1,0 +1,14 @@
+{
+  "name": "mcp-tailwindplus",
+  "description": "The TailwindPlus MCP server, as a plugin",
+  "owner": {
+    "name": "Richard Michael"
+  },
+  "plugins": [
+    {
+      "name": "tailwindplus",
+      "source": "./plugin",
+      "description": "Search, preview and retrieve TailwindPlus components"
+    }
+  ]
+}
